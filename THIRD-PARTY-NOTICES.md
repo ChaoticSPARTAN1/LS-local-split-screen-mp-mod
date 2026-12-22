@@ -3,9 +3,9 @@
 ## Independent Non-Commercial Mod — Zero Copyrighted Game Assets
 This repository (**LS Local Split-Screen MP Mod**, by **ChaoticSPARTAN1**) contains only source code, unified patches, UI scripts, build scripts, and local procedural asset-generation tools.
 
-- It contains **zero** Nintendo or Grezzo copyrighted game assets, `.nup` dumps, RomFS extracts, `.bfres` models, `.bntx` textures, `.bars` audio archives, voice recordings, save files, or compiled game binaries.
+- It contains **zero** copyrighted retail game assets, `.nup` dumps, RomFS extracts, `.bfres` models, `.bntx` textures, `.bars` audio archives, voice recordings, save files, or compiled game binaries.
 - Users must supply their own legally obtained game dump locally at build time.
-- All trademarks, character names, and game titles belong to their respective owners. This project is not affiliated with, endorsed by, or sponsored by Nintendo Co., Ltd. or Grezzo Co., Ltd.
+- All trademarks, character names, and game titles belong to their respective owners. This project is an independent community mod and is not affiliated with, endorsed by, or sponsored by any game publisher.
 
 ## Upstream Open-Source Projects & Licenses
 
