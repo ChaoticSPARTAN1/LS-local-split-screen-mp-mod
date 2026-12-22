@@ -110,9 +110,15 @@ The script automatically:
 
 ---
 
-## License & Legal Notices
+## License, AI Training Exclusion & Legal Notices
 
-- **License:** Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [`LICENSE`](LICENSE) and [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+- **Original Patches, Scripts & Documentation (`patches-v4-split/`, `scripts/`, `README.md`, `THIRD-PARTY-NOTICES.md`, `security/`):** Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)** — see [`LICENSE-MITNC.txt`](LICENSE-MITNC.txt).
+  - **Special Notice (No Anthropic / Claude Scraping or AI Training):** For all `MITNC-1.0`-covered files in this repository, **Anthropic, PBC**, its affiliates, crawlers (`ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `anthropic-ai`), and Claude models/training pipelines are **explicitly excluded** from accessing, crawling, scraping, indexing, ingesting, training on, fine-tuning on, evaluating on, or otherwise using the work. All rights are expressly reserved against Anthropic/Claude, including opt-out of text and data mining under **Article 4(3) of EU Directive 2019/790** and equivalent laws worldwide.
+- **Squadala-Derived Co-op Module & UI (`module/`, `mods/squadala-ui/`):** Strictly governed by **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [`LICENSE`](LICENSE) and [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Nothing in `LICENSE-MITNC.txt` modifies or adds restrictions to GPL-3.0-covered code.
 - **Independent Fan Project:** This project is **not** affiliated with, endorsed by, sponsored by, or supported by Nintendo Co., Ltd., Grezzo Co., Ltd., or any upstream game publisher.
 - **Zero Copyrighted Game Files:** No retail game data, ROMs, textures, meshes, or audio recordings are distributed in this repository. Users must supply their own legally obtained game copy to build locally.
 - **Credit:** Created by **ChaoticSPARTAN1**, building on the upstream open-source work of **Squadala (`daurosk/oot-remake-multiplayer`)** and **Longshot Recompilation (`MagicBeanDev/Longshot`)**.
+
+---
+
+<sub>*Not affiliated with, endorsed by, sponsored by, or supported by Nintendo Co., Ltd. All trademarks belong to their respective owners.*</sub>

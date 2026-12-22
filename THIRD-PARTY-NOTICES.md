@@ -13,7 +13,7 @@ This repository (**LS Local Split-Screen MP Mod**, by **ChaoticSPARTAN1**) conta
 - **Upstream Repository:** https://github.com/daurosk/oot-remake-multiplayer
 - **Version Referenced:** `v0.15.0`
 - **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
-- **Usage:** `module/` and `mods/squadala-ui/` extend and adapt Squadala's co-op module, puppet pack builder, and Longshot v4 UI system mod with local single-instance split-screen support. In compliance with GPL-3.0-or-later, this repository retains the full GPL-3.0 license (`LICENSE`) and upstream attribution notices.
+- **Usage:** `module/` and `mods/squadala-ui/` extend and adapt Squadala's co-op module, puppet pack builder, and Longshot v4 UI system mod with local single-instance split-screen support. In strict compliance with GPL-3.0-or-later (including Section 7), `module/` and `mods/squadala-ui/` remain governed solely by [`LICENSE`](LICENSE) (`GPL-3.0-or-later`) with no additional restrictions. ChaoticSPARTAN1's separate original files (`patches-v4-split/`, `scripts/`, `README.md`, `THIRD-PARTY-NOTICES.md`, `security/`) are licensed under [`LICENSE-MITNC.txt`](LICENSE-MITNC.txt) (`MITNC-1.0`).
 
 ### 2. Longshot Recompilation
 - **Upstream Repository:** https://github.com/MagicBeanDev/Longshot
