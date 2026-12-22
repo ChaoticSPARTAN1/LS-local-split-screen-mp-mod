@@ -1,0 +1,102 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0115 on Longshot v3.0.0, was patch 0038 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0038"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+
+Co-op split screen: the world's scene renderer can be made
+ with a slot per player's view
+
+oot-remake-multiplayer's patch 0038 for Longshot v3.0.0-rc.4 (lift + host; after 0037 in the batch; DRAFT, not built). The world's
+scene renderer is made at boot with one layer slot (main+0xc5bd00: its count through x21 at main+0xc5d12c, the slot
+array at renderer+0x130), so a second world layer for player 2's view got no slot (seen on rc.4 with gdb, E12-E14).
+C after that load raises the count to HOS_COOP_SPLIT_VIEWS (2 to 4) when it is 1. Unset: the game as shipped.
+---
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index d083a37f2fb98d30984893075b4603dc98d67da5..fb9312bc7000b18e833fc55f31e7b2a171843ba3 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -317,6 +317,20 @@ void hos_coop_local_hud(uint64_t canvas, float r0[4], float r1[4]) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_local_hud) coop_local_hud(canvas, r0, r1);
+ }
+ 
++/* (patch 0038) nx2/coop_local_slots.py: how many player views the world's scene renderer gets slots for, when the set-up
++   makes it at boot (before the module loads): HOS_COOP_SPLIT_VIEWS=2 (to 4); 0 (unset, or anything else): the game's own
++   count, as shipped. Read once; the set-up runs on one thread. */
++int hos_coop_split_views(void) {
++    static int views = -1;
++    if (views < 0) {
++        const char *e = getenv("HOS_COOP_SPLIT_VIEWS");
++        const int v = e ? atoi(e) : 0;
++        views = v >= 2 && v <= 4 ? v : 0;
++        if (views) hos_log("coop: split screen: the world's scene renderer gets %d view slots (HOS_COOP_SPLIT_VIEWS)", views);
++    }
++    return views;
++}
++
+ /* nvn_native.c nvnQueuePresentTexture: every present, once the module is loaded (it loads at a frame hook). */
+ void hos_coop_present(void) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) coop_frame(NULL, HOS_COOP_SITE_PRESENT);
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index ad11ebf4b6249ccb6ddd054ebc5f1fd1901a537e..fd3365abc2372d1a0c4ff9f36d57ade9c3c07991 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -71,6 +71,8 @@ def install(lifter, img, build_id):
+     coop_local_pad.install(lifter, img, build_id)
+     import coop_local_views   # (patch 0026: split screen, each view in its own part of the picture)
+     coop_local_views.install(lifter, img, build_id)
++    import coop_local_slots   # (patch 0038: split screen, a scene renderer slot per player's view)
++    coop_local_slots.install(lifter, img, build_id)
+     import coop_actor_lift   # (patch 0007: enemies, breakables, drops, projectiles)
+     coop_actor_lift.install(lifter, img, build_id)
+     import coop_puppet_guard   # (patch 0002: the other players' Link)
+diff --git a/nx2/coop_local_slots.py b/nx2/coop_local_slots.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7112e8987d6d960f18130d38d23bff2eb55a31e
+--- /dev/null
++++ b/nx2/coop_local_slots.py
+@@ -0,0 +1,47 @@
++"""Co-op split screen: the world's scene renderer made with a slot for each player's view (oot-remake-multiplayer's patch
++0038, after 0026; its PLAN-local-splitscreen.md "E13 result", "E14 result").
++
++Each world layer draws through a scene renderer (layer+0x888) at its slot (layer+0x8e8). The renderer's slots, and their
++per-slot data, are made once, when the set-up builds it (main+0xc5bd00, called by the pipeline factory main+0xc5aa20 from
++the layer set-up main+0xe35a50): five loads of the slot count, through x21 (`ldp x21, x22, [sp, #8]` at main+0xc5d12c;
++the loads at main+0xc5d140 .. +0xc5d1a8, the last one the slot array at renderer+0x130, allocated by main+0xeaee50). The
++world's count is 1, so a second world layer (player 2's view) gets no slot (main+0xdb8ad0 answers -1).
++
++After that load, the count is raised to hos_coop_split_views() (host/coop_bridge.c: HOS_COOP_SPLIT_VIEWS, 0 when unset)
++when it is 1: off by default, and then the game is as shipped. It must be known at boot: the renderer is made before the
++co-op module loads. Words and build id are checked.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++SITE = 0xc5d12c
++WORDS = (0xf901d509, 0xa940dbf5, 0xf94013f4)   # str x9, [x8, #936]; ldp x21, x22, [sp, #8]; ldr x20, [sp, #32]
++FUNCTION = 0xc5bd00
++TEXT = ("{ extern int hos_coop_split_views(void); const int _v = hos_coop_split_views(); "
++        "if (_v >= 2 && _v <= 4 && c->x[21]) { const uint32_t _n = (uint32_t)recomp_load32(c, c->x[21]); "
++        "if (_n == 1) recomp_store32(c, c->x[21], (uint64_t)_v); } }"
++        "   /* (nx2/coop_local_slots.py: a scene renderer slot per player's view) */")
++
++
++def _word(img, pc):
++    try:
++        return img.word(pc)
++    except Exception:
++        return None
++
++
++def install(lifter, img, build_id):
++    """The site into lifter.after; nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op local slots: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    pc = MAIN + SITE
++    have = [_word(img, pc - 4), _word(img, pc), _word(img, pc + 4)]
++    if have != list(WORDS):
++        print("co-op local slots: main+%#x holds %s, not %s: left out" % (
++            SITE, " ".join("?" if w is None else "%08x" % w for w in have), " ".join("%08x" % w for w in WORDS)))
++        return 0
++    lifter.after[pc] = (lifter.after[pc] + "\n" if pc in lifter.after else "") + TEXT
++    lifter.no_local.add(MAIN + FUNCTION)
++    print("co-op local slots: the scene renderer's slot count at main+%#x" % SITE)
++    return 1

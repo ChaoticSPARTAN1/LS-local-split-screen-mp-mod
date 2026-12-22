@@ -1,0 +1,85 @@
+# spawn-bomb (spawn sync, docs/spawns.md): A pulls a bomb and throws it; B, at
+# the same save spot, should show the bomb copy and its explosion at the same
+# time. Needs LICHII_COOP_OBJECTS_CHEAT=1 (bomb bag and 20 bombs; the auto save
+# has none). Waits 15 s first so a slower B has loaded the scene and the cheat
+# has filled the pouch. The menu path is s6-autotest's (bomb.A.txt): PLUS, the
+# Items page, bombs at column 1 row 3 (the cursor starts on the slingshot), A
+# puts them on ZR. The first ZR opens a "Bomb" help box (and makes a bomb
+# that is gone in 0.1 s); it stays up through A and two more ZR (each again a
+# 0.1 s bomb, 2026-11-09). Then holding ZR pulls one, ZR throws.
+# A first walks right, away from the cow at the save spot (A next to it talks
+# to it), so that B, looking ahead, sees the throw.
+#! switches LICHII_COOP_OBJECTS_CHEAT=1
+mark start
+wait 900
+mark ready
+stick 1 0 50
+wait 30
+mark moved
+press PLUS
+wait 90
+press L
+wait 30
+press L
+wait 30
+press L
+wait 30
+press L
+wait 30
+press R
+wait 30
+press R
+wait 45
+mark items-page
+press DLEFT
+wait 20
+press DDOWN
+wait 20
+press DDOWN
+wait 20
+mark on-bombs
+press A
+wait 45
+press PLUS
+wait 90
+mark slot
+press ZR
+wait 60
+mark help
+press A
+wait 45
+mark help-closed
+# A 6-tick ZR press made a bomb that was deleted 0.1 s later, when ZR was let go (chunk 2,
+# 2026-11-10: five presses, five 0.1 s bombs, count still 20). Holding ZR (60 and 150 ticks,
+# run 20261110-010524) made no difference: each bomb is still deleted 0.1 s after it appears,
+# while ZR is held. So it is not the input: the cheat's bombs (bag, count, capacity) are not
+# enough for the game to let Link keep one. Needs a save with real bombs, or the missing flag.
+hold ZR 60
+wait 30
+mark pulled
+press ZR 10
+wait 20
+mark thrown
+wait 30
+mark flying
+wait 30
+mark landed
+wait 30
+mark fuse1
+wait 30
+mark fuse2
+wait 30
+mark fuse3
+wait 30
+mark fuse4
+wait 60
+mark boom
+# A second try with a longer hold, in case 60 ticks was not enough.
+hold ZR 150
+wait 30
+mark pulled2
+press ZR 10
+wait 20
+mark thrown2
+wait 200
+mark end

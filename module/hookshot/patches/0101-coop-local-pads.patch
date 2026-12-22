@@ -1,0 +1,242 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0101 on Longshot v3.0.0, was patch 0024 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0024"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+Merge on v3: host/coop_bridge.c, 3 hunks, the mod's 0028/0030 lines kept beside ours.
+
+Co-op local pads: each local player's Link reads its own
+ controller, player 2's buttons reach the menus, split-screen hooks
+
+oot-remake-multiplayer's patch 0024 (after 0023). DRAFT, not built yet. On Longshot rc.3 every Link reads controller 0
+in the Player's own pad read (main+0x574ab0, once per Player actor), getController inlined as ldr x20, [x22, #0xb0] at
+main+0x574b44 (buttons) and main+0x574f20 (sticks), so a second local Link moves with the first. C after each of those
+loads, and after the same load in the "UI" reads (main+0x3303d18 and three more of the same form), asks the co-op
+module's optional export hos_coop_local_ctl (host/hos_coop_local.h) for the controller to read instead. Two more sites
+for split screen, so it needs no second rebuild: after the stick loads (main+0x574f74) hos_coop_local_turn may turn an
+extra player's sticks to its own camera, and after the HUD canvas's projection load (main+0x774368, after
+nx2/oot_wide.py's edit) hos_coop_local_hud_fit may fit the HUD into player 1's view. Without the module or the exports:
+the game as shipped. Every site's words and the build id are checked.
+---
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 89fe118a66829045035554c2d378579a5dfe4c5f..72a98f78414d735e656b5c697effcedee99c698e 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -9,6 +9,7 @@
+ #include "hos_coop_api.h"
+ #include "hos_coop_view.h"   /* (oot-remake-multiplayer, patch 0019) */
+ #include "control.h"         /* (the Insert menu's settings, as the control bridge has them) */
++#include "hos_coop_local.h"  /* (oot-remake-multiplayer, patch 0024) */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -92,6 +93,9 @@ static int (*coop_title_hold)(void);   /* (optional, patch 0028: Skip title scre
+    the page, not shown) or -2 (no page of its own) (any thread, often) */
+ static void (*coop_game_screen)(void *ctx, uint64_t screen);
+ static int (*coop_pause_page)(void);
++static hos_coop_local_ctl_fn coop_local_ctl;   /* (optional, patch 0024: local pads, nx2/coop_local_pad.py) */
++static hos_coop_local_turn_fn coop_local_turn; /* (optional, patch 0024: a local player's sticks, the same file) */
++static hos_coop_local_hud_fit_fn coop_local_hud; /* (optional, patch 0024: the HUD in player 1's view) */
+ /* Bytes for the next call's pointers: in the game's stack between the call's stack words (bridge_call's sp + 32) and the
+    hook's own sp, which the called function does not touch (it only writes below its sp): [sp - 0x1c0, sp - 0xc0). x8,
+    where a function puts a result it returns in memory, is [sp - 0xb0, sp - 0x30) (bridge_call). */
+@@ -203,6 +207,9 @@ static void load(void) {
+     coop_title_hold = (int (*)(void))(void *)GetProcAddress(m, "hos_coop_title_hold");
+     coop_game_screen = (void (*)(void *, uint64_t))(void *)GetProcAddress(m, "hos_coop_game_screen");
+     coop_pause_page = (int (*)(void))(void *)GetProcAddress(m, "hos_coop_game_pause_page");
++    coop_local_ctl = (hos_coop_local_ctl_fn)(void *)GetProcAddress(m, "hos_coop_local_ctl");
++    coop_local_turn = (hos_coop_local_turn_fn)(void *)GetProcAddress(m, "hos_coop_local_turn");
++    coop_local_hud = (hos_coop_local_hud_fit_fn)(void *)GetProcAddress(m, "hos_coop_local_hud_fit");
+     if (!start || !coop_frame || !coop_hold || !coop_stop) {
+         hos_log("coop: %s lacks an export: co-op off", path);
+         __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
+@@ -273,6 +280,24 @@ int hos_coop_view_filter(double eye[3], double target[3]) {
+     return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_view ? coop_view(eye, target) : 0;
+ }
+ 
++/* nx2/coop_local_pad.py: after the game loads controller 0 at a pad read (HOS_COOP_LOCAL_SITE_*, hos_coop_local.h), the
++   controller it reads instead: the module's answer, or the one it loaded. Any game thread; no lock (the module's
++   answer reads only). Before the module is loaded, or without its export: controller 0, the game as shipped. */
++uint64_t hos_coop_local_pad(uint64_t component, uint64_t manager, uint64_t controller, int site) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2 || !coop_local_ctl) return controller;
++    const uint64_t got = coop_local_ctl(site, component, manager, controller);
++    return got ? got : controller;
++}
++/* nx2/coop_local_pad.py: the Player's sticks just loaded (hos_coop_local.h hos_coop_local_turn_fn); left as they are without
++   the module or its export */
++void hos_coop_local_sticks(uint64_t component, float a[2], float b[2]) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_local_turn) coop_local_turn(component, a, b);
++}
++/* nx2/coop_local_pad.py: the HUD canvas's projection rows (hos_coop_local.h hos_coop_local_hud_fit_fn) */
++void hos_coop_local_hud(uint64_t canvas, float r0[4], float r1[4]) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_local_hud) coop_local_hud(canvas, r0, r1);
++}
++
+ /* nvn_native.c nvnQueuePresentTexture: every present, once the module is loaded (it loads at a frame hook). */
+ void hos_coop_present(void) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) coop_frame(NULL, HOS_COOP_SITE_PRESENT);
+diff --git a/host/hos_coop_local.h b/host/hos_coop_local.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..491d24f9fe36e83174970de4469481eb7fc957d7
+--- /dev/null
++++ b/host/hos_coop_local.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Local co-op's own pads (oot-remake-multiplayer, docs/local-coop.md; our patch 0024): each local player's Link reads
++   its own controller, and player 2's buttons reach the game's menus.
++
++   nx2/coop_local_pad.py puts C after a few of the game's loads of controller 0 (getController inlined as
++   `ldr xT, [xM, #0xb0]`, xM the controller manager): the Player's pad read (its buttons and its sticks, x19 the
++   Player's input component) and the "UI" reads. The C asks host/coop_bridge.c, which asks the module's optional
++   export hos_coop_local_ctl on the game's thread that runs that read: the controller to read instead, or the one it
++   was given (0 also means that). The answer must be one of the manager's controllers. A module without the export:
++   controller 0 everywhere, the game as shipped. Generic: no further Hookshot build for other choices.
++   The same file is in Hookshot's host/ through our patch and in our repository (hookshot/src): keep them equal. Plain C. */
++#ifndef HOS_COOP_LOCAL_H
++#define HOS_COOP_LOCAL_H
++#include <stdint.h>
++
++#define HOS_COOP_LOCAL_VERSION 1
++
++/* Where a read is (the `site` argument) */
++#define HOS_COOP_LOCAL_SITE_LINK_BUTTONS 0   /* main+0x574b44: the Player's buttons (x19 its input component) */
++#define HOS_COOP_LOCAL_SITE_LINK_STICKS 1    /* main+0x574f20: the Player's sticks (x19 its input component) */
++#define HOS_COOP_LOCAL_SITE_MENU 2           /* main+0x3303d18: "UI", the pause and map buttons (component 0) */
++#define HOS_COOP_LOCAL_SITE_MENU_MORE1 3     /* main+0x570d78: "UI" (component 0) */
++#define HOS_COOP_LOCAL_SITE_MENU_MORE2 4     /* main+0x57273c: "UI" (component 0) */
++#define HOS_COOP_LOCAL_SITE_MENU_MORE3 5     /* main+0x287fe30: "UI" (component 0) */
++
++/* The controller the read at `site` takes; `controller` (or 0) to leave it. Called on any of the game's threads. */
++typedef uint64_t (*hos_coop_local_ctl_fn)(int site, uint64_t component, uint64_t manager, uint64_t controller);
++
++/* (split screen) The Player's two sticks as its pad read just loaded them (a = +0x120, b = +0x128, x then y), x19 its
++   input component: the module's optional export hos_coop_local_turn may change them in place (an extra player's Link
++   then walks relative to its own camera). Any game thread. */
++typedef void (*hos_coop_local_turn_fn)(uint64_t component, float a[2], float b[2]);
++
++/* (split screen) The HUD canvas's projection rows 0 and 1 (after nx2/oot_wide.py's squeeze), x0 the canvas: the module's
++   optional export hos_coop_local_hud_fit may change them in place (the HUD into player 1's view). The game's thread
++   that sets the canvas up. */
++typedef void (*hos_coop_local_hud_fit_fn)(uint64_t canvas, float r0[4], float r1[4]);
++
++#endif
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index abbce4d4a4bb83b454f6d6f9ab6a48a0179a1586..3e8369e8bf87652f539e86eca18f410f80793b2c 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -67,6 +67,8 @@ def install(lifter, img, build_id):
+     coop_player_wraps.install(lifter, img, build_id)
+     import coop_local_wraps   # (patch 0023: the AI nodes that read the Player's controller)
+     coop_local_wraps.install(lifter, img, build_id)
++    import coop_local_pad   # (patch 0024: each local player's Link reads its own controller)
++    coop_local_pad.install(lifter, img, build_id)
+     import coop_actor_lift   # (patch 0007: enemies, breakables, drops, projectiles)
+     coop_actor_lift.install(lifter, img, build_id)
+     import coop_puppet_guard   # (patch 0002: the other players' Link)
+diff --git a/nx2/coop_local_pad.py b/nx2/coop_local_pad.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a96ec6958f0525640fbb4c62fde358d81495478
+--- /dev/null
++++ b/nx2/coop_local_pad.py
+@@ -0,0 +1,104 @@
++"""Co-op's local pads (oot-remake-multiplayer's patch 0024, its docs/local-coop.md): each local player's Link reads its
++own controller, and player 2's buttons reach the game's menus. C after a few of the game's instructions
++(a64_lift.py Lifter.after), calling host/coop_bridge.c.
++
++The Player's pad read (main+0x574ab0) runs once for each Player actor (slot 51 of the Player's vtable, through
++main+0x4b7190), with x19 its input component (the actor at [x19+0x18]). It asks the controller manager for controller 0
++twice, getController inlined as `ldr x20, [x22, #0xb0]`: the buttons at main+0x574b44, the sticks at main+0x574f20. So
++both Links read player 1's pad, and move together. The menus' read (main+0x3303ca0, requester "UI") loads it the same
++way at main+0x3303d18; three more "UI" reads have the same form (sites 3 to 5, what they read for not known yet).
++
++After each load, hos_coop_local_pad (host/coop_bridge.c) asks the module's optional export hos_coop_local_ctl
++(host/hos_coop_local.h) for the controller to read instead. Without the module, or with its answer 0, the register
++keeps controller 0: the game as shipped. Every site's words are checked (the load, the requester-lock check after it,
++the call before it) and the build id: another game version leaves the sites out, and says so.
++
++SITES: (main offset, the site number, the load's register, the manager's register, the component's register or None,
++the words before / at / after the site).
++"""
++
++MAIN = 0x80020000   # (main's base in this image: nx2/eden_image.py)
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++
++SITES = (
++    # the Player's buttons: bl the requester lock (main+0x576420); ldr x20, [x22, #0xb0]; ldr w8, [x22, #0x15c]
++    (0x574b44, 0, 20, 22, 19, (0x94000638, 0xf9405ad4, 0xb9415ec8)),
++    # the Player's sticks: the same, later in the same function
++    (0x574f20, 1, 20, 22, 19, (0x94000541, 0xf9405ad4, 0xb9415ec8)),
++    # "UI": the pause and map buttons (+0x8 only)
++    (0x3303d18, 2, 20, 22, None, (0x9749c9c3, 0xf9405ad4, 0xb9415ec8)),
++    # "UI", by form: ldr x22, [x25, #0xb0]; ldr w8, [x25, #0x15c] (reads +0x128 after)
++    (0x570d78, 3, 22, 25, None, (0x940015ab, 0xf9405b36, 0xb9415f28)),
++    # "UI", by form: ldr x0, [x20, #0xb0]; ldr w9, [x20, #0x15c]
++    (0x57273c, 4, 0, 20, None, (0x2a0003e8, 0xf9405a80, 0xb9415e89)),
++    # "UI", by form: ldr x21, [x22, #0xb0]; ldr w8, [x22, #0x15c] (reads +0x128 and +0x120 after)
++    (0x287fe30, 5, 21, 22, None, (0x9773d97d, 0xf9405ad5, 0xb9415ec8)),
++)
++# Split screen (phase 3b): after the stick site's four loads (+0x128 into s12, s11; +0x120 into s0, s1), C hands both
++# pairs to hos_coop_local_sticks, which may turn them for an extra player's Link: its stick then moves it relative to its
++# own camera, not player 1's. (main offset, the words before / at / after: ldr s0; ldr s1, [x20, #0x124]; ldr s2)
++STICK_SITES = ((0x574f74, (0xbd412280, 0xbd412681, 0xbd4e8662)),)
++STICKS_TEXT = ("{ extern void hos_coop_local_sticks(uint64_t component, float a[2], float b[2]); float _a[2], _b[2]; "
++               "memcpy(&_a[0], c->vreg[0], 4); memcpy(&_a[1], c->vreg[1], 4); "
++               "memcpy(&_b[0], c->vreg[12], 4); memcpy(&_b[1], c->vreg[11], 4); "
++               "hos_coop_local_sticks(c->x[19], _a, _b); uint32_t _u; "
++               "memcpy(&_u, &_a[0], 4); a64_vset64(c->vreg[0], _u); memcpy(&_u, &_a[1], 4); a64_vset64(c->vreg[1], _u); "
++               "memcpy(&_u, &_b[0], 4); a64_vset64(c->vreg[12], _u); memcpy(&_u, &_b[1], 4); a64_vset64(c->vreg[11], _u); }"
++               "   /* (nx2/coop_local_pad.py: the sticks, turned for a local player's camera) */")
++
++# Split screen (phase 3b): the HUD canvas's projection rows, after `ldp q1, q4, [x2]` at main+0x774368 and after
++# nx2/oot_wide.py's own C there (coop_hooks installs after oot_wide, and _add appends): hos_coop_local_hud may fit the
++# game's HUD into player 1's view. x0 is the canvas (its screen's vtable 0x1b8 before it, as oot_wide reads it).
++HUD_SITES = ((0x774368, (0x4e813800, 0xad401041, 0x4f819070)),)
++HUD_TEXT = ("{ extern void hos_coop_local_hud(uint64_t canvas, float r0[4], float r1[4]); float _r0[4], _r1[4]; "
++            "memcpy(_r0, c->vreg[1], 16); memcpy(_r1, c->vreg[4], 16); hos_coop_local_hud(c->x[0], _r0, _r1); "
++            "memcpy(c->vreg[1], _r0, 16); memcpy(c->vreg[4], _r1, 16); }"
++            "   /* (nx2/coop_local_pad.py: the HUD in player 1's view) */")
++
++# The functions the sites are in: their registers stay in the context (A64_LOCAL_REGS), as the C reads and writes c->x
++FUNCTIONS = (0x574ab0, 0x3303ca0, 0x570c50, 0x572700, 0x287fb20, 0x774330)
++
++TEXT = ("{ extern uint64_t hos_coop_local_pad(uint64_t component, uint64_t manager, uint64_t controller, int site); "
++        "c->x[%d] = hos_coop_local_pad(%s, c->x[%d], c->x[%d], %d); }   /* (nx2/coop_local_pad.py: site %d) */")
++
++
++def _word(img, pc):
++    try:
++        return img.word(pc)
++    except Exception:
++        return None
++
++
++def _add(lifter, pc, text):
++    lifter.after[pc] = (lifter.after[pc] + "\n" if pc in lifter.after else "") + text
++
++
++def install(lifter, img, build_id):
++    """The sites into lifter.after; a site whose words differ is left out. Returns how many went in."""
++    if build_id != BUILD_ID:
++        print("co-op local pads: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    n = 0
++    for off, site, rt, rm, rc, words in SITES:
++        pc = MAIN + off
++        have = [_word(img, pc - 4), _word(img, pc), _word(img, pc + 4)]
++        if have != list(words):
++            print("co-op local pads: main+%#x holds %s, not %s: site %d left out" % (
++                off, " ".join("?" if w is None else "%08x" % w for w in have), " ".join("%08x" % w for w in words),
++                site))
++            continue
++        _add(lifter, pc, TEXT % (rt, "c->x[%d]" % rc if rc is not None else "0", rm, rt, site, site))
++        n += 1
++    for off, words, text in [s + (STICKS_TEXT,) for s in STICK_SITES] + [s + (HUD_TEXT,) for s in HUD_SITES]:
++        pc = MAIN + off
++        have = [_word(img, pc - 4), _word(img, pc), _word(img, pc + 4)]
++        if have != list(words):
++            print("co-op local pads: main+%#x holds %s, not %s: left out" % (
++                off, " ".join("?" if w is None else "%08x" % w for w in have), " ".join("%08x" % w for w in words)))
++            continue
++        _add(lifter, pc, text)
++        n += 1
++    for f in FUNCTIONS:
++        lifter.no_local.add(MAIN + f)
++    print("co-op local pads: %d of %d sites" % (n, len(SITES) + len(STICK_SITES) + len(HUD_SITES)))
++    return n

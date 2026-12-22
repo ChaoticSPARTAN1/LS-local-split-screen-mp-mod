@@ -1,0 +1,62 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0113 on Longshot v3.0.0, was patch 0036 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0036"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+Reduced on v3: only the split_layout() export reader (gpu/vk/vk_coop.cpp/.h). The two-view code of the rc.4 patch is not ported.
+
+Co-op split screen: the temporal chain takes each player's
+ view on its own and upscales it into its part of the picture
+
+oot-remake-multiplayer's patch 0036 for Longshot v3.0.0-rc.4 (renderer only; after 0035; DRAFT, not built: a g++
+syntax check of the changed files passes). When the co-op module says the picture has two players' views
+(hos_coop_local_view_layout, found as the drawing exports are): each scene draw is matched to its view (by its target,
+and with one target for both by where its viewport starts: split_views.h); each view keeps its own camera, chain images
+and history (State's per-view fields swapped with a bank, AMD FSR 4's context with fsr4_view); each gameplay upscale is
+its view's, made at its part's size and copied into its part of the output (no shader change). The jitter sequence and
+DLSS Frame Generation's inputs are player 1's view's. One view: as before.
+---
+diff --git a/gpu/vk/vk_coop.cpp b/gpu/vk/vk_coop.cpp
+index e868ef4adf107b9aeac059d1b10680160f0ee174..f91ab6464d049de9ba2265b5b91bb0940c20b517 100644
+--- a/gpu/vk/vk_coop.cpp
++++ b/gpu/vk/vk_coop.cpp
+@@ -274,4 +274,29 @@ bool scene_shift(float out[2]) {
+     return out[0] != 0.0f || out[1] != 0.0f;
+ }
+ 
++// (patch 0036) The module's split-screen layout: int out[2] = {views, stacked}, looked for as scene_shift
++int split_layout(bool* stacked) {
++    using layout_fn = void (*)(int out[2]);
++    static std::atomic<layout_fn> fn{nullptr};
++    static std::atomic<int> wait{0};
++    if (stacked) *stacked = false;
++    layout_fn f = fn.load(std::memory_order_acquire);
++    if (!f && wait.fetch_sub(1, std::memory_order_relaxed) <= 0) {
++        wait.store(60, std::memory_order_relaxed);
++#ifdef _WIN32
++        HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++        f = m ? (layout_fn)(void *)GetProcAddress(m, "hos_coop_local_view_layout") : nullptr;
++#else
++        void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++        f = m ? (layout_fn)dlsym(m, "hos_coop_local_view_layout") : nullptr;
++#endif
++        if (f) fn.store(f, std::memory_order_release);
++    }
++    if (!f) return 1;
++    int o[2] = {1, 0};
++    f(o);
++    if (stacked) *stacked = o[1] != 0;
++    return o[0] == 2 ? 2 : 1;
++}
++
+ }  // namespace mkwvk::coop
+diff --git a/gpu/vk/vk_coop.h b/gpu/vk/vk_coop.h
+index 12042fc9fedb9ae9c6d51b4ae4bf9f985852f009..880f61b115e66d6d80d7fce0062b50daae613071 100644
+--- a/gpu/vk/vk_coop.h
++++ b/gpu/vk/vk_coop.h
+@@ -39,5 +39,8 @@ bool menu_picture(int tab, HosCoopMenuPicture *out, const float window[4], float
+ /// (oot-remake-multiplayer, patch 0027) Split screen: the clip-space centre the module put the scene's view at (its
+ /// export hos_coop_local_view_shift, patch 0026's hos_coop_local_views.h); false and 0 0 with no module or no split
+ bool scene_shift(float out[2]);
++/// (oot-remake-multiplayer, patch 0036) Split screen: how many players' views the picture has now (1 or 2: the module's
++/// hos_coop_local_view_layout) and whether they are stacked; 1 with no module or no split
++int split_layout(bool* stacked);
+ 
+ }  // namespace mkwvk::coop

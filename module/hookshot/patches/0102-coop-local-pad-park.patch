@@ -1,0 +1,65 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0102 on Longshot v3.0.0, was patch 0025 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0025"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+
+Co-op local pads: a pad can be parked, so a controller lying
+ around does nothing
+
+oot-remake-multiplayer's patch 0025 (after 0016; host only, no lift). DRAFT, not built yet. Local co-op ties player 1
+to the keyboard plus one controller, the first one pressed. hos_coop_pad_take with npad 4 parks a pad: it leaves player
+1's merged pad (and its motion and rumble) and answers no Npad. Any number may be parked; a parked pad can still be
+read and taken as Npad No.2 to No.4. Nothing changes until the module parks a pad.
+---
+diff --git a/host/nn_hid.c b/host/nn_hid.c
+index 8df697473928a8a36393ab59833aeec0b051a804..4ebd91aab0de44d0fd990361d17557ed72b366ae 100644
+--- a/host/nn_hid.c
++++ b/host/nn_hid.c
+@@ -1521,7 +1521,8 @@ HLE(_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi) {
+    - hos_coop_pad_read: its buttons as the game would get them (Switch NpadButton bits, the menu's binds) and its
+      sticks (left x, y, right x, y), taken or not, any thread (the Local co-op page's "press A to join"); 1 when open;
+    - hos_coop_pad_take: npad 1 to 3 makes the pad of that serial Npad No.2 to No.4 (left out of player 1's merged
+-     pad; another pad that was that Npad is given back), 0 gives it back; 1 when done. */
++     pad; another pad that was that Npad is given back), 4 parks it (patch 0025: left out of player 1's merged pad,
++     no Npad; any number of pads), 0 gives it back; 1 when done. */
+ #ifdef _WIN32
+ #define HOS_COOP_HID_EXPORT __declspec(dllexport)
+ #else
+diff --git a/host/pad_sdl.c b/host/pad_sdl.c
+index 0e92b059a7f04e5bc52667b7651bd4fb1373d9e1..3fffd7bcbb81e742afb87346e1be5db4e22ae012 100644
+--- a/host/pad_sdl.c
++++ b/host/pad_sdl.c
+@@ -74,7 +74,7 @@ static char state_name[128];   /* the first controller's name (host/prompts.c: t
+ static uint64_t slot_raw[MAX_PADS];
+ static int32_t slot_stick[MAX_PADS][4];
+ static uint32_t slot_serial[MAX_PADS];   /* 0: no pad in the slot (or a motion-only one) */
+-static int taken_npad[MAX_PADS];          /* 0: not taken; 1 to 3: Npad No.2 to No.4 */
++static int taken_npad[MAX_PADS];          /* 0: not taken; 1 to 3: Npad No.2 to No.4; 4: parked (patch 0025) */
+ static uint32_t taken_serial[MAX_PADS];
+ static int pad_taken(int i) {   /* (the poll's thread) */
+     AcquireSRWLockShared(&state_lock);
+@@ -685,19 +685,23 @@ int hos_sdl_pad_slot(int n, uint32_t *serial, char *name, size_t cap, uint64_t *
+     ReleaseSRWLockShared(&state_lock);
+     return open;
+ }
++/* (oot-remake-multiplayer's patch 0025) npad 4 parks the pad: it leaves player 1's merged pad (and its motion and
++   rumble) and is no Npad of the game's, so a controller lying around does nothing while local co-op ties player 1 to
++   one pad. Any number of pads may be parked; it can still be read (hos_sdl_pad_slot) and taken as an Npad. */
+ int hos_sdl_pad_take(int n, uint32_t serial, int npad) {
+-    if (npad < 0 || npad > 3) return 0;
++    if (npad < 0 || npad > 4) return 0;
+     AcquireSRWLockExclusive(&state_lock);
+     const int slot = slot_of(n);
+     const int ok = slot >= 0 && serial && slot_serial[slot] == serial;
+     if (ok) {
+-        for (int i = 0; npad && i < MAX_PADS; i++)
++        for (int i = 0; npad && npad != 4 && i < MAX_PADS; i++)
+             if (taken_npad[i] == npad) taken_npad[i] = 0;
+         taken_npad[slot] = npad;
+         taken_serial[slot] = serial;
+     }
+     ReleaseSRWLockExclusive(&state_lock);
+-    if (ok) hos_log("hid: controller %d %s", n, npad ? "taken by a local player" : "given back to player 1");
++    if (ok) hos_log("hid: controller %d %s", n, npad == 4 ? "parked (it does nothing)" : npad ? "taken by a local player"
++                                                                                     : "given back to player 1");
+     return ok;
+ }
+ /* The pad that is that Npad (1 to 3: No.2 to No.4), its own buttons and sticks; 0 when no pad is */

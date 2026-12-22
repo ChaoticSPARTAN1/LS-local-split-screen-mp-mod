@@ -1,0 +1,57 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0100 on Longshot v3.0.0, was patch 0023 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0023"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+
+Co-op local input: the two AI nodes that read the Player's
+ controller are wrapped
+
+oot-remake-multiplayer's patch 0023 (after 0017). On Longshot rc.3 the Player's input never passes through the
+functions patch 0017 wraps: a run under gdb counted 0 calls of main+0x279cda0, +0x279ce80, +0x279e2c0, +0x3025850 and
++0x3b25e00 in play, while Link walked. A hardware watch on controller 0's held word found the readers: two AI nodes,
+main+0x66ce50 (it picks the controller by the index on its input port, getController inlined: [manager+0xb0] for 0,
+[manager+0x110 + 8 * (i - 1)] for 1 to 3, [manager+0xb8] for 4) and main+0x5765e0 (controller 0, [manager+0xb0]). Each
+writes the controller's words into its own fields, which its output ports point at. Wrapped as patch 0005's wraps
+(ids 20 and 21), the co-op module can write an extra local player's controller there after the node ran.
+---
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index cd126a73822f055775e0d638200e8d203ea682eb..abbce4d4a4bb83b454f6d6f9ab6a48a0179a1586 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -65,6 +65,8 @@ def install(lifter, img, build_id):
+     coop_world_wraps.install(lifter, img, build_id)
+     import coop_player_wraps   # (patch 0017: the other players' Link reads its own input)
+     coop_player_wraps.install(lifter, img, build_id)
++    import coop_local_wraps   # (patch 0023: the AI nodes that read the Player's controller)
++    coop_local_wraps.install(lifter, img, build_id)
+     import coop_actor_lift   # (patch 0007: enemies, breakables, drops, projectiles)
+     coop_actor_lift.install(lifter, img, build_id)
+     import coop_puppet_guard   # (patch 0002: the other players' Link)
+diff --git a/nx2/coop_local_wraps.py b/nx2/coop_local_wraps.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a88f8c4d0c7eaa2852b571c547c7b46bcc3efd22
+--- /dev/null
++++ b/nx2/coop_local_wraps.py
+@@ -0,0 +1,24 @@
++"""Co-op's wrapped AI nodes for local co-op (oot-remake-multiplayer's patch 0023, its docs/local-coop.md).
++
++The Player's input is read by two AI nodes (found with a hardware watch on controller 0, Longshot rc.3): each writes the
++controller's words into its own fields, where its output ports point. Wrapped with patch 0005's wraps, the co-op module
++writes an extra local player's controller there for that player's Link, after the node ran.
++
++WRAPS: (id as in the module's coop_local_input.h, main offset, its first words), as coop_world_wraps.WRAPS.
++"""
++import coop_world_wraps
++
++WRAPS = (
++    # (x0 = node) the controller its input port names: held +0x8 -> node+0x20, +0x114 -> +0x24, +0xc -> +0x28, +0x10 -> +0x2c
++    (20, 0x66ce50, (0xd503237f, 0xd10143ff, 0xa9027bfd, 0xa90357f6, 0xa9044ff4, 0x910083fd, 0xd0023088, 0xaa0003f3)),
++    # (x0 = node) controller 0: sticks +0x128 -> node+0x20, +0x120 -> +0x28, +0x114 -> +0x30, held +0x8 -> +0x34
++    (21, 0x5765e0, (0xd503237f, 0xa9ba7bfd, 0xa9016ffc, 0xa90267fa, 0xa9035ff8, 0xa90457f6, 0xa9054ff4, 0x910003fd)),
++    # (x0 = the skeleton's pose copy, w1..w2 its bones) the pose a model with physics gets each frame, copied over its
++    # local transforms ([x0+0x18]): an other-model puppet's copied pose goes back on after it (coop_pose.cpp, retarget)
++    (22, 0x14e1180, (0x6b02003f, 0x5400134a, 0x52800c08, 0x52800b0b, 0x93407c2c, 0x93407c4d, 0x1e2e1000, 0x937a7c2a)),
++)
++
++
++def install(lifter, img, build_id):
++    """The wraps into lifter.wraps, with patch 0005's checks; returns how many went in."""
++    return coop_world_wraps.install(lifter, img, build_id, WRAPS)

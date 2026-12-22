@@ -1,0 +1,95 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0114 on Longshot v3.0.0, was patch 0037 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0037"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+Merge on v3: host/coop_bridge.c, 2 hunks, the mod's 0028/0030 lines kept beside ours.
+
+Co-op split screen: the module may frame any view the game
+ builds, not only the gameplay one
+
+oot-remake-multiplayer's patch 0037 for Longshot v3.0.0-rc.4 (host only, after 0019; DRAFT, not built). hos_oot_free_view
+asked the module (hos_coop_view, patch 0019) for the gameplay view alone. Every other LookAtCamera view the game builds
+now goes to the module's optional hos_coop_view2(view, eye, target), so a second player's view (a second world layer's
+camera, or a second pass's) is framed as the gameplay one is. Without the export: as before.
+---
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 4fec39fc443c10c3d95ca1283316350422854b49..d083a37f2fb98d30984893075b4603dc98d67da5 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -94,6 +94,7 @@ static int (*coop_title_hold)(void);   /* (optional, patch 0028: Skip title scre
+    the page, not shown) or -2 (no page of its own) (any thread, often) */
+ static void (*coop_game_screen)(void *ctx, uint64_t screen);
+ static int (*coop_pause_page)(void);
++static hos_coop_view2_fn coop_view2;   /* (optional, patch 0037: any other view, split screen) */
+ static hos_coop_local_ctl_fn coop_local_ctl;   /* (optional, patch 0024: local pads, nx2/coop_local_pad.py) */
+ static hos_coop_local_turn_fn coop_local_turn; /* (optional, patch 0024: a local player's sticks, the same file) */
+ static hos_coop_local_hud_fit_fn coop_local_hud; /* (optional, patch 0024: the HUD in player 1's view) */
+@@ -210,6 +211,7 @@ static void load(void) {
+     coop_title_hold = (int (*)(void))(void *)GetProcAddress(m, "hos_coop_title_hold");
+     coop_game_screen = (void (*)(void *, uint64_t))(void *)GetProcAddress(m, "hos_coop_game_screen");
+     coop_pause_page = (int (*)(void))(void *)GetProcAddress(m, "hos_coop_game_pause_page");
++    coop_view2 = (hos_coop_view2_fn)(void *)GetProcAddress(m, "hos_coop_view2");
+     coop_local_ctl = (hos_coop_local_ctl_fn)(void *)GetProcAddress(m, "hos_coop_local_ctl");
+     coop_local_turn = (hos_coop_local_turn_fn)(void *)GetProcAddress(m, "hos_coop_local_turn");
+     coop_local_hud = (hos_coop_local_hud_fit_fn)(void *)GetProcAddress(m, "hos_coop_local_hud_fit");
+@@ -284,6 +286,10 @@ void hos_coop_title(Ctx *c, uint64_t screen, int event) {
+ int hos_coop_view_filter(double eye[3], double target[3]) {
+     return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_view ? coop_view(eye, target) : 0;
+ }
++/* (patch 0037) hos_main.c hos_oot_free_view: any other view for the module (hos_coop_view.h hos_coop_view2_fn) */
++int hos_coop_view_filter2(uint64_t view, double eye[3], double target[3]) {
++    return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_view2 ? coop_view2(view, eye, target) : 0;
++}
+ 
+ /* nx2/coop_local_pad.py: after the game loads controller 0 at a pad read (HOS_COOP_LOCAL_SITE_*, hos_coop_local.h), the
+    controller it reads instead: the module's answer, or the one it loaded. Any game thread; no lock (the module's
+diff --git a/host/hos_coop_view.h b/host/hos_coop_view.h
+index 2e7b586d04f67525f26df6b8f7c1161053269588..1e015248c7747f4327188060df521900313ed6c8 100644
+--- a/host/hos_coop_view.h
++++ b/host/hos_coop_view.h
+@@ -12,7 +12,13 @@
+    (tests/hookshot/module_test.cpp checks it). Plain C. */
+ #ifndef HOS_COOP_VIEW_H
+ #define HOS_COOP_VIEW_H
++#include <stdint.h>
+ 
+ typedef int (*hos_coop_view_fn)(double eye[3], double target[3]);   /* 1: replaced */
+ 
++/* (our patch 0037, split screen) The same for any other LookAtCamera's view the game builds (`view`: its guest address):
++   the optional export hos_coop_view2, asked by hos_oot_free_view for every view that is not the gameplay one, so a
++   second player's view (a second world layer's camera, or a second pass) is framed by the module the same way. */
++typedef int (*hos_coop_view2_fn)(uint64_t view, double eye[3], double target[3]);   /* 1: replaced */
++
+ #endif
+diff --git a/host/hos_main.c b/host/hos_main.c
+index e5103a0cb8d25359a1269215b6f62fad9fc27103..7f311c05ee72c29a01de20da9c56db0d3788ba12 100644
+--- a/host/hos_main.c
++++ b/host/hos_main.c
+@@ -1839,12 +1839,13 @@ static void oot_build_free_view(Ctx *c, uint64_t view, uint64_t out) {
+ /* (oot-remake-multiplayer, patch 0019) The co-op module's camera (hos_coop_view.h): it gets the game's eye and target and
+    may give others; then the gameplay view is built from them as the free camera builds its own (right, up, back rows, the
+    eye's offset in the fourth column). 1: the module framed it */
+-static int oot_coop_view(Ctx *c, uint64_t view) {
++static int oot_coop_view(Ctx *c, uint64_t view, int gameplay) {
+     int hos_coop_view_filter(double eye[3], double target[3]);
++    int hos_coop_view_filter2(uint64_t view, double eye[3], double target[3]);   /* (patch 0037: any other view) */
+     double eye[3], target[3];
+     memcpy(eye, A64_PTR(view + 96), sizeof eye);
+     memcpy(target, A64_PTR(view + 120), sizeof target);
+-    if (!hos_coop_view_filter(eye, target)) return 0;
++    if (!(gameplay ? hos_coop_view_filter(eye, target) : hos_coop_view_filter2(view, eye, target))) return 0;
+     const double x = eye[0] - target[0], y = eye[1] - target[1], z = eye[2] - target[2];
+     if (!(hypot(x, z) > 1e-6) || !isfinite(x + y + z)) return 0;   /* (straight down, or not a number: the game's own) */
+     const double yaw = atan2(x, z), pitch = atan2(y, hypot(x, z));
+@@ -1870,8 +1871,11 @@ void hos_oot_free_view(Ctx *c, uint64_t view) {
+     if (!view || recomp_load64(c, view) != 0x84c18a88ULL) return;
+ 
+     // Camera zero supplies the gameplay view. The same matrix routine also serves other cameras.
+-    if (oot_gameplay_view(c) != view) return;
+-    if (oot_coop_view(c, view)) return;   /* (oot-remake-multiplayer, patch 0019: the co-op module's camera first) */
++    if (oot_gameplay_view(c) != view) {   /* (oot-remake-multiplayer, patch 0037: any other view, for the co-op module) */
++        oot_coop_view(c, view, 0);
++        return;
++    }
++    if (oot_coop_view(c, view, 1)) return;   /* (oot-remake-multiplayer, patch 0019: the co-op module's camera first) */
+ 
+     static SRWLOCK lock = SRWLOCK_INIT;
+     AcquireSRWLockExclusive(&lock);

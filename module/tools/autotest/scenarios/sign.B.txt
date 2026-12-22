@@ -1,0 +1,28 @@
+# sign, B: warps in with A, is put back at the start point and faces the post (see sign.A.txt).
+mark start
+warp KakarikoVillage_Child Kakariko_GraveYardSide
+wait 1200
+mark title
+press A
+wait 180
+press A
+wait 180
+press A
+wait 300
+press A
+wait 2400
+mark after
+place -1.73 101.54 68.8
+wait 60
+toward -7.46 71.12 10   # face it, so the camera looks at it
+press ZL 10             # nothing to target: the camera swings behind Link, onto the post
+mark watching
+wait 420
+toward -7.46 71.12 6
+press ZL 10
+mark framed
+wait 300
+toward -7.46 71.12 6
+press ZL 10
+mark b-end
+wait 300

@@ -1,0 +1,1145 @@
+// Scripted controller input for automatic tests; see coop_testinput.h.
+// The parser and the stepper have no emulator code (the tests build them
+// alone); the part that drives the emulated pad is only built with LICHII_COOP.
+#include "coop_testinput.h"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace CoopTestInput {
+
+namespace {
+
+constexpr std::uint32_t kPressTicks = 6;
+constexpr std::uint32_t kMaxStepTicks = 60 * 60 * 10;  // 10 minutes
+
+std::vector<std::string_view> Words(std::string_view line) {
+    std::vector<std::string_view> words;
+    std::size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) {
+            ++i;
+        }
+        const std::size_t start = i;
+        while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i]))) {
+            ++i;
+        }
+        if (i > start) {
+            words.push_back(line.substr(start, i - start));
+        }
+    }
+    return words;
+}
+
+std::string Upper(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+bool Ticks(std::string_view word, std::uint32_t& out) {
+    if (word.empty() || word.size() > 9) {
+        return false;
+    }
+    std::uint32_t value = 0;
+    for (const char c : word) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        value = value * 10 + static_cast<std::uint32_t>(c - '0');
+    }
+    if (value == 0 || value > kMaxStepTicks) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool Axis(std::string_view word, std::int32_t& out) {
+    const std::string s(word);
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (s.empty() || end != s.c_str() + s.size() || !std::isfinite(v) || v < -1.0 || v > 1.0) {
+        return false;
+    }
+    out = static_cast<std::int32_t>(std::lround(v * kStickMax));
+    return true;
+}
+
+// Adds `word` ("A+LSTICK_UP") to the step. False on an unknown name.
+bool Keys(std::string_view word, Step& step, std::string& bad) {
+    struct Name {
+        const char* name;
+        std::uint64_t button;
+    };
+    static constexpr Name kNames[] = {
+        {"A", kA},          {"B", kB},           {"X", kX},           {"Y", kY},
+        {"L", kL},          {"R", kR},           {"ZL", kZL},         {"ZR", kZR},
+        {"PLUS", kPlus},    {"MINUS", kMinus},   {"LCLICK", kLClick}, {"RCLICK", kRClick},
+        {"DUP", kDUp},      {"DDOWN", kDDown},   {"DLEFT", kDLeft},   {"DRIGHT", kDRight},
+    };
+    std::size_t start = 0;
+    while (start <= word.size()) {
+        std::size_t end = word.find('+', start);
+        if (end == std::string_view::npos) {
+            end = word.size();
+        }
+        const std::string key = Upper(word.substr(start, end - start));
+        start = end + 1;
+        bool found = false;
+        for (const Name& n : kNames) {
+            if (key == n.name) {
+                step.buttons |= n.button;
+                found = true;
+                break;
+            }
+        }
+        if (!found && (key.rfind("LSTICK_", 0) == 0 || key.rfind("RSTICK_", 0) == 0)) {
+            auto& stick = key[0] == 'L' ? step.left : step.right;
+            if (!stick) {
+                stick = Stick{};
+            }
+            const std::string dir = key.substr(7);
+            found = true;
+            if (dir == "UP") {
+                stick->y = kStickMax;
+            } else if (dir == "DOWN") {
+                stick->y = -kStickMax;
+            } else if (dir == "LEFT") {
+                stick->x = -kStickMax;
+            } else if (dir == "RIGHT") {
+                stick->x = kStickMax;
+            } else {
+                found = false;
+            }
+        }
+        if (!found) {
+            bad = key;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Number(std::string_view word, float& out) {
+    const std::string s(word);
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (s.empty() || end != s.c_str() + s.size() || !std::isfinite(v) || std::fabs(v) > 1e6) {
+        return false;
+    }
+    out = static_cast<float>(v);
+    return true;
+}
+
+constexpr double kPi = 3.14159265358979323846;
+
+double Wrap(double a) {
+    while (a > kPi) {
+        a -= 2 * kPi;
+    }
+    while (a < -kPi) {
+        a += 2 * kPi;
+    }
+    return a;
+}
+
+} // namespace
+
+// wear: the PlayerStatus flag of each gear slot (docs/items.md), or nothing.
+std::optional<std::string> WearFlag(std::string_view slot) {
+    std::string low(slot);
+    for (auto& ch : low) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (low == "weapon") return "EquipWeapon";
+    if (low == "shield") return "EquipShield";
+    if (low == "head") return "EquipHeadArmor";
+    if (low == "armor") return "EquipArmor";
+    if (low == "boots") return "EquipBoot";
+    if (low == "hand") return "EquipHandArmor";
+    return std::nullopt;
+}
+
+// assign: the values of PlayerStatus.AssignableItem.Child / .Adult (Enum,
+// GameDataList of build e0f3ccfaf50065ae).
+bool AssignableItem(std::string_view name) {
+    static constexpr std::string_view kValues[] = {
+        "Empty", "DekuStick", "DekuNut", "Bomb", "Boomerang", "SlingShot", "Hookshot",
+        "Longshot", "Hammer", "GlassTruth", "Bombchu", "DinFire", "FaroreWind", "NayruLove",
+        "MagicBean", "BottleA", "BottleB", "BottleC", "BottleD", "FishingRod", "Lure",
+        "KeatonMask", "SkullMask", "SpookyMask", "BunnyMask", "TruthMask", "GoronMask",
+        "ZoraMask", "GerudoMask", "HeavyBoot", "HoverBoot", "Bow", "WeirdEgg", "AlarmCucco",
+        "ZeldaLetter", "PocketEgg", "PocketCucco", "CojiroCucco", "OddMushroom", "OddPowder",
+        "PoacherSaw", "BrokenSword", "Prescription", "EyeballFrog", "EyeDrop", "ClaimCheck",
+        "SheikahWarp", "FireArrow", "IceArrow", "LightArrow", "ScrubBusinessSeed", "BottleE",
+        "Amiibo", "SinkLure", "NormalLure"};
+    for (const std::string_view v : kValues) {
+        if (v == name) return true;
+    }
+    return false;
+}
+
+namespace {
+
+constexpr std::uint32_t kGotoTicks = 600;  // 10 s
+constexpr float kMovedM = 0.4f;            // movement that teaches the camera model
+constexpr double kMinMagnitude = 0.45;     // slower near the point, never a crawl
+
+} // namespace
+
+std::optional<Script> Parse(std::string_view text, std::string& error) {
+    Script script;
+    int number = 0;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        std::size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) {
+            end = text.size();
+        }
+        std::string_view line = text.substr(pos, end - pos);
+        pos = end + 1;
+        ++number;
+        if (const auto hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        const auto w = Words(line);
+        if (w.empty()) {
+            continue;
+        }
+        const std::string cmd = Upper(w[0]);
+        const auto fail = [&](const std::string& why) {
+            error = "line " + std::to_string(number) + ": " + why;
+            return std::nullopt;
+        };
+        Step step;
+        step.line = number;
+        std::string bad;
+        if (cmd == "WAIT") {
+            if (w.size() != 2 || !Ticks(w[1], step.ticks)) {
+                return fail("want: wait TICKS");
+            }
+        } else if (cmd == "HOLD") {
+            // An optional mark is said halfway through the hold, while the
+            // keys are still down (an item aimed with ZR is put away when it
+            // lets go, so a mark after the hold sees nothing in the hand).
+            if (w.size() < 3 || w.size() > 4 || !Ticks(w[2], step.ticks)) {
+                return fail("want: hold KEYS TICKS [MARK]");
+            }
+            if (w.size() == 4) {
+                step.mark = std::string(w[3]);
+            }
+            if (!Keys(w[1], step, bad)) {
+                return fail("unknown key " + bad);
+            }
+        } else if (cmd == "PRESS") {
+            std::uint32_t ticks = kPressTicks;
+            if (w.size() < 2 || w.size() > 3 || (w.size() == 3 && !Ticks(w[2], ticks))) {
+                return fail("want: press KEYS [TICKS]");
+            }
+            if (!Keys(w[1], step, bad)) {
+                return fail("unknown key " + bad);
+            }
+            step.ticks = ticks;
+            script.steps.push_back(step);
+            Step release;
+            release.line = number;
+            release.ticks = ticks;
+            step = release;
+        } else if (cmd == "STICK" || cmd == "RSTICK") {
+            Stick s;
+            if (w.size() < 4 || w.size() > 5 || !Axis(w[1], s.x) || !Axis(w[2], s.y) ||
+                !Ticks(w[3], step.ticks)) {
+                return fail("want: " + Upper(w[0]) + " X Y TICKS [KEYS], X and Y from -1 to 1");
+            }
+            if (w.size() == 5 && !Keys(w[4], step, bad)) {
+                return fail("unknown key " + bad);
+            }
+            (cmd == "STICK" ? step.left : step.right) = s;
+        } else if (cmd == "GOTO") {
+            step.kind = Kind::go;
+            step.ticks = kGotoTicks;
+            if (w.size() < 3 || w.size() > 5 || !Number(w[1], step.x) || !Number(w[2], step.z) ||
+                (w.size() >= 4 && (!Number(w[3], step.radius) || step.radius < 0.2f)) ||
+                (w.size() == 5 && !Ticks(w[4], step.ticks))) {
+                return fail("want: goto X Z [RADIUS] [TICKS], radius at least 0.2");
+            }
+        } else if (cmd == "TOWARD") {
+            step.kind = Kind::toward;
+            if (w.size() < 4 || w.size() > 5 || !Number(w[1], step.x) || !Number(w[2], step.z) ||
+                !Ticks(w[3], step.ticks)) {
+                return fail("want: toward X Z TICKS [KEYS]");
+            }
+            if (w.size() == 5 && !Keys(w[4], step, bad)) {
+                return fail("unknown key " + bad);
+            }
+        } else if (cmd == "WARP") {
+            if (w.size() < 2 || w.size() > 3) {
+                return fail("want: warp SCENE [START]");
+            }
+            step.kind = Kind::warp;
+            step.mark = std::string(w[1]);
+            if (w.size() == 3) {
+                step.start = std::string(w[2]);
+            }
+        } else if (cmd == "PLACE") {
+            step.kind = Kind::place;
+            if (w.size() != 4 || !Number(w[1], step.x) || !Number(w[2], step.y) || !Number(w[3], step.z)) {
+                return fail("want: place X Y Z");
+            }
+        } else if (cmd == "PLACE2") {
+            step.kind = Kind::place2;
+            if (w.size() != 4 || !Number(w[1], step.x) || !Number(w[2], step.y) || !Number(w[3], step.z)) {
+                return fail("want: place2 X Y Z");
+            }
+        } else if (cmd == "CHAT") {
+            if (w.size() < 2) {
+                return fail("want: chat TEXT");
+            }
+            step.kind = Kind::chat;
+            const auto from = static_cast<std::size_t>(w[1].data() - line.data());
+            const auto to = static_cast<std::size_t>(w.back().data() + w.back().size() - line.data());
+            step.mark = std::string(line.substr(from, to - from));
+        } else if (cmd == "KILL") {
+            if (w.size() != 2) {
+                return fail("want: kill ACTOR");
+            }
+            step.kind = Kind::kill;
+            step.mark = std::string(w[1]);
+        } else if (cmd == "GIVE") {
+            if (w.size() != 2) {
+                return fail("want: give ITEM");
+            }
+            step.kind = Kind::give;
+            step.mark = std::string(w[1]);
+        } else if (cmd == "SETFLAG") {
+            // setflag NAME VALUE: this game's Int or Bool flag NAME (a GameDataList
+            // name) to VALUE, through the game's queue. Test only.
+            int value = 0;
+            const auto* end = w.size() == 3 ? w[2].data() + w[2].size() : nullptr;
+            if (w.size() != 3 || std::from_chars(w[2].data(), end, value).ptr != end) {
+                return fail("want: setflag NAME VALUE (an Int or Bool flag, a whole number)");
+            }
+            step.kind = Kind::setflag;
+            step.mark = std::string(w[1]);
+            step.start = std::string(w[2]);
+        } else if (cmd == "SETENUM") {
+            // setenum NAME VALUE: this game's Enum flag NAME (a GameDataList name,
+            // or 0x and its hash: a Threads of Time quest's name is not in the
+            // romfs) to the value named VALUE (flag_hash), through the game's
+            // queue. Test only (issue 193).
+            if (w.size() != 3) {
+                return fail("want: setenum NAME VALUE (an Enum flag, or 0xHASH, and a value's name)");
+            }
+            step.kind = Kind::setenum;
+            step.mark = std::string(w[1]);
+            step.start = std::string(w[2]);
+        } else if (cmd == "WEAR") {
+            if (w.size() != 3 || !WearFlag(w[1])) {
+                return fail("want: wear weapon|shield|head|armor|boots|hand NAME");
+            }
+            step.kind = Kind::wear;
+            step.start = std::string(w[1]);
+            step.mark = std::string(w[2]);
+        } else if (cmd == "ASSIGN") {
+            if (w.size() != 2 || !AssignableItem(w[1])) {
+                return fail("want: assign ITEM (Bow, Hookshot, Hammer, SlingShot, Bomb, ...: "
+                            "the item button enum's names)");
+            }
+            step.kind = Kind::assign;
+            step.mark = std::string(w[1]);
+        } else if (cmd == "SYNC") {
+            std::uint32_t games = 0;
+            if (w.size() != 3 || !Ticks(w[2], games) || games < 1 || games > 4) {
+                return fail("want: sync NAME GAMES (one word, then 1 to 4)");
+            }
+            step.kind = Kind::sync;
+            step.mark = std::string(w[1]);
+            step.ticks = games;
+        } else if (cmd == "MARK") {
+            if (w.size() != 2) {
+                return fail("want: mark NAME (one word)");
+            }
+            step.kind = Kind::mark;
+            step.mark = std::string(w[1]);
+        } else {
+            return fail("unknown command " + std::string(w[0]));
+        }
+        script.steps.push_back(std::move(step));
+    }
+    if (script.steps.empty()) {
+        error = "no steps";
+        return std::nullopt;
+    }
+    return script;
+}
+
+Runner::Runner(Script script) : script_(std::move(script)) {}
+
+bool Runner::Steering() const {
+    return index_ < script_.steps.size() && (script_.steps[index_].kind == Kind::go ||
+                                             script_.steps[index_].kind == Kind::toward);
+}
+
+// The left stick now points at `stick_angle` (none: centred or not ours).
+// A new direction starts a new window to learn from.
+void Runner::Hold(std::optional<double> stick_angle, double now_s) {
+    const bool same = stick_angle && stick_angle_ &&
+                      std::fabs(Wrap(*stick_angle - *stick_angle_)) < 0.2;
+    if (!same) {
+        stick_since_ = now_s;
+        window_pos_.reset();
+    }
+    stick_angle_ = stick_angle;
+}
+
+// Learns the camera from how Link moved while the stick held one direction:
+// from kSettleS after it took that direction, every 0.4 m walked.
+void Runner::Learn(double now_s, std::optional<std::array<float, 2>> player) {
+    if (player && prev_player_ &&
+        std::hypot((*player)[0] - (*prev_player_)[0], (*player)[1] - (*prev_player_)[1]) > 3.0f) {
+        // A jump: a new scene or a warp, with a new camera. Learn again.
+        heading_.reset();
+        mirror_known_ = false;
+        mirror_ = 1.0;
+        window_pos_.reset();
+    }
+    if (player) {
+        prev_player_ = player;
+    }
+    if (!player || !stick_angle_ || now_s - stick_since_ < kSettleS) {
+        return;
+    }
+    if (!window_pos_) {
+        window_pos_ = player;
+        return;
+    }
+    const float dx = (*player)[0] - (*window_pos_)[0];
+    const float dz = (*player)[1] - (*window_pos_)[1];
+    if (std::hypot(dx, dz) < kMovedM) {
+        return;
+    }
+    const double seen = std::atan2(dz, dx);
+    const double stick = *stick_angle_ - kPi / 2;
+    if (heading_ && !mirror_known_) {
+        // The probe: stick off up (right first). Unmirrored, Link walks the
+        // stick's turn from heading; mirrored, the same turn the other way.
+        if (std::fabs(stick) > 0.7) {  // any stick well off up tells the two apart
+            const double plain = std::fabs(Wrap(seen - (*heading_ + stick)));
+            const double flipped = std::fabs(Wrap(seen - (*heading_ - stick)));
+            mirror_ = plain <= flipped ? 1.0 : -1.0;
+            mirror_known_ = true;
+        }
+        window_pos_ = player;
+        return;
+    }
+    const double fresh = Wrap(seen - mirror_ * stick);
+    heading_ = heading_ ? Wrap(*heading_ + 0.5 * Wrap(fresh - *heading_)) : fresh;
+    window_pos_ = player;
+}
+
+void Runner::Advance(double now_s, std::optional<std::array<float, 2>> player,
+                     std::vector<std::string>& log, std::optional<Camera> camera) {
+    camera_ = camera;
+    Learn(now_s, player);
+    while (index_ < script_.steps.size()) {
+        const Step& s = script_.steps[index_];
+        const double length = static_cast<double>(s.ticks) / kTicksPerSecond;
+        if (s.kind == Kind::mark) {
+            log.push_back("mark " + s.mark);
+            ++index_;  // the next step starts when this one did
+            continue;
+        }
+        if (s.kind == Kind::sync) {
+            if (!barrier_ || barrier_(s.mark, s.ticks)) {
+                log.push_back("sync " + s.mark + " passed");
+                ++index_;
+                step_start_ = now_s;  // what follows starts together in every game
+                continue;
+            }
+            out_ = Output{};  // let go of every button while we wait
+            Hold(std::nullopt, now_s);
+            return;
+        }
+        if (s.kind == Kind::warp || s.kind == Kind::give || s.kind == Kind::wear ||
+            s.kind == Kind::assign || s.kind == Kind::chat || s.kind == Kind::kill ||
+            s.kind == Kind::setflag || s.kind == Kind::setenum) {
+            requests_.push_back(Request{s.kind, s.mark, s.start});
+            ++index_;
+            continue;
+        }
+        if (s.kind == Kind::place || s.kind == Kind::place2) {
+            requests_.push_back(Request{s.kind, {}, {}, {s.x, s.y, s.z}});
+            ++index_;
+            continue;
+        }
+        if (s.kind == Kind::go) {
+            const bool there =
+                player && std::hypot(s.x - (*player)[0], s.z - (*player)[1]) <= s.radius;
+            if (there || now_s - step_start_ >= length) {
+                if (!there) {
+                    log.push_back("goto timed out at line " + std::to_string(s.line));
+                }
+                ++index_;
+                step_start_ = now_s;
+                aimed_at_ = -1.0;
+                progress_pos_.reset();
+                continue;
+            }
+            Steer(s, now_s, player);
+            return;
+        }
+        if (s.kind == Kind::timed && !s.mark.empty() && marked_index_ != index_ &&
+            now_s - step_start_ >= length / 2) {
+            log.push_back("mark " + s.mark);  // hold KEYS TICKS MARK: halfway
+            marked_index_ = index_;
+        }
+        if (now_s - step_start_ >= length) {
+            ++index_;
+            step_start_ += length;  // timed steps keep exact time between them
+            aimed_at_ = -1.0;
+            continue;
+        }
+        if (s.kind == Kind::toward) {
+            Steer(s, now_s, player);
+            return;
+        }
+        out_ = Output{s.buttons, s.left, s.right};
+        std::optional<double> angle;
+        if (s.left && (s.left->x != 0 || s.left->y != 0)) {
+            angle = std::atan2(static_cast<double>(s.left->y), s.left->x);
+        }
+        Hold(angle, now_s);
+        return;
+    }
+    out_ = Output{};
+    Hold(std::nullopt, now_s);
+}
+
+void Runner::Steer(const Step& step, double now_s, std::optional<std::array<float, 2>> player) {
+    out_.buttons = step.buttons;
+    out_.right.reset();
+    if (!player) {
+        out_.left = Stick{0, 0};
+        Hold(std::nullopt, now_s);
+        return;
+    }
+    // Keep the last aim for a while so Link walks one way long enough to
+    // learn from; a toward step aims once.
+    const double dist = std::hypot(step.x - (*player)[0], step.z - (*player)[1]);
+    // With the camera given, aim every frame (it turns as Link walks); else
+    // keep an aim long enough to learn from, shorter when close.
+    const double every = camera_ ? 0.0 : (dist > 2.5 ? kAimEveryS : 0.1);
+    const bool keep = aimed_at_ >= 0.0 && out_.left && now_s >= detour_until_ &&
+                      (step.kind == Kind::toward || now_s - aimed_at_ < every);
+    if (keep) {
+        return;
+    }
+    // Stuck (a wall, the other player's puppet): no progress for kStuckS
+    // turns the push a quarter turn, the other side each time, for a moment.
+    if (!progress_pos_ || std::hypot((*player)[0] - (*progress_pos_)[0],
+                                     (*player)[1] - (*progress_pos_)[1]) >= 0.3f) {
+        progress_pos_ = player;
+        progress_at_ = now_s;
+    } else if (now_s - progress_at_ >= kStuckS) {
+        detour_until_ = now_s + kDetourS;
+        detour_side_ = -detour_side_;
+        progress_pos_ = player;
+        progress_at_ = now_s;
+    }
+    const double detour = now_s < detour_until_ ? detour_side_ * kPi / 2 : 0.0;
+    if (camera_) {
+        // Straight from the camera: the stick that walks Link toward the point.
+        double wx = step.x - (*player)[0];
+        double wz = step.z - (*player)[1];
+        const double len = std::hypot(wx, wz);
+        if (len > 1e-6) {
+            wx /= len;
+            wz /= len;
+        }
+        double sx = wx * camera_->right_x + wz * camera_->right_z;
+        double sy = wx * camera_->forward_x + wz * camera_->forward_z;
+        double angle = std::atan2(sy, sx) + detour;
+        const double magnitude = (step.kind == Kind::go && detour == 0.0)
+                                     ? std::clamp(dist / 2.0, kMinMagnitude, 1.0)
+                                     : 1.0;
+        out_.left = Stick{
+            static_cast<std::int32_t>(std::lround(std::cos(angle) * magnitude * kStickMax)),
+            static_cast<std::int32_t>(std::lround(std::sin(angle) * magnitude * kStickMax))};
+        aimed_at_ = now_s;
+        Hold(angle, now_s);
+        return;
+    }
+    // No camera model yet: stick up, then stick right once, and learn from both.
+    double angle = (!heading_ ? kPi / 2 : 0.0) + detour;
+    double magnitude = 1.0;
+    if (heading_ && mirror_known_) {
+        const double want = std::atan2(step.z - (*player)[1], step.x - (*player)[0]);
+        angle = kPi / 2 + mirror_ * Wrap(want - *heading_) + detour;
+        if (step.kind == Kind::go && detour == 0.0) {
+            magnitude = std::clamp(dist / 2.0, kMinMagnitude, 1.0);
+        }
+    }
+    out_.left = Stick{static_cast<std::int32_t>(std::lround(std::cos(angle) * magnitude * kStickMax)),
+                      static_cast<std::int32_t>(std::lround(std::sin(angle) * magnitude * kStickMax))};
+    aimed_at_ = now_s;
+    Hold(angle, now_s);
+}
+
+} // namespace CoopTestInput
+
+#ifdef LICHII_COOP
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+
+#include "common/logging.h"
+#include "coop/host/flags.hpp"
+#include "coop/host/game_flags.hpp"
+#include "coop/host/player_reader.hpp"
+#include "coop_test_flag_name.h"   // (rc2-auto-24: setflag 0xHASH / Capacity.<ammo>)
+#include "coop_cheats.h"
+#include "coop_every.h"
+#include "coop_boss.h"
+#include "coop_camera.h"
+#include "coop_flags.h"
+#include "coop_hook.h"
+#include "coop_objects.h"
+#include "coop_test_place2_game.h"
+#include "core/arm/debug.h"
+#include "core/core.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/loader/loader.h"
+#include "core/memory.h"
+#ifndef COOP_HOOKSHOT
+#include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/hid_core.h"
+#include "hid_core/hid_types.h"
+#endif
+
+namespace CoopTestInput {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr double kWarpGiveUpS = 90.0;
+
+// What the injector gives the pad: written on the present thread, read on
+// the input thread.
+struct Shared {
+    std::mutex mutex;
+    Output out;
+};
+
+struct Running {
+    std::unique_ptr<Runner> runner;
+    std::shared_ptr<Shared> shared;
+    Clock::time_point start;
+#ifndef COOP_HOOKSHOT
+    Core::HID::EmulatedController* controller = nullptr;
+#endif
+};
+
+struct State {
+    bool checked_env = false;
+    std::optional<std::array<float, 3>> link;  // our Link's place this frame (x, height, z)
+    std::filesystem::path path;  // empty: off
+    std::filesystem::file_time_type seen_time{};
+    std::uintmax_t seen_size = 0;
+    bool seen = false;
+    CoopEvery::Every check{CoopEvery::kQuarterUs};
+    Kernel::KProcess* process = nullptr;
+    u64 main = 0;
+    std::optional<Running> running;
+    struct PendingWarp {
+        std::string scene;
+        std::string start;
+        double since = 0.0;
+        double asked = 0.0;
+        std::optional<std::array<float, 2>> from;  // Link before the warp
+    };
+    std::optional<PendingWarp> warp;
+} g_state;  // only touched on the present thread
+
+// The emulator plays LICHII_COOP_TEST_SCRIPT whole, input and all. Hookshot's
+// driver (tools/autotest/hookshot.py) gives the input through Hookshot's
+// control bridge and writes only the steps that need the game's inside (place,
+// give, assign, chat, setflag, setenum, wear, kill) to LICHII_COOP_TEST_COMMANDS,
+// a few lines at a time; the module plays them at once and empties the file,
+// so the driver knows they were taken.
+#ifdef COOP_HOOKSHOT
+#define COOP_TEST_ENV "LICHII_COOP_TEST_COMMANDS"
+#else
+#define COOP_TEST_ENV "LICHII_COOP_TEST_SCRIPT"
+#endif
+#define COOP_WIDEN2(x) L##x
+#define COOP_WIDEN(x) COOP_WIDEN2(x)
+
+std::filesystem::path EnvPath() {
+#ifdef _MSC_VER
+    wchar_t* value = nullptr;
+    std::size_t size = 0;
+    if (_wdupenv_s(&value, &size, COOP_WIDEN(COOP_TEST_ENV)) != 0 || value == nullptr) {
+        return {};
+    }
+    std::filesystem::path p(value);
+    std::free(value);
+    return p;
+#else
+    const char* value = std::getenv(COOP_TEST_ENV);
+    return value ? std::filesystem::path(value) : std::filesystem::path{};
+#endif
+}
+
+#ifndef COOP_HOOKSHOT
+Core::HID::EmulatedController* PickController(Core::System& system) {
+    auto& hid = system.HIDCore();
+    auto* player1 = hid.GetEmulatedController(Core::HID::NpadIdType::Player1);
+    if (player1 != nullptr && player1->IsConnected()) {
+        return player1;
+    }
+    auto* handheld = hid.GetEmulatedController(Core::HID::NpadIdType::Handheld);
+    if (handheld != nullptr && handheld->IsConnected()) {
+        return handheld;
+    }
+    return nullptr;
+}
+#endif
+
+// Link's position (x, z), for goto and toward.
+std::optional<std::array<float, 2>> PlayerXZ(Core::System& system) {
+    auto* process = system.ApplicationProcess();
+    if (process == nullptr) {
+        return std::nullopt;
+    }
+    if (process != g_state.process) {
+        g_state.process = process;
+        Loader::AppLoader::Modules modules;
+        if (system.GetAppLoader().ReadNSOModules(modules) != Loader::ResultStatus::Success ||
+            modules.empty()) {
+            modules = Core::FindModules(process);
+        }
+        g_state.main = 0;
+        for (const auto& [address, name] : modules) {
+            if (name == "main" || name.starts_with("main.")) {
+                g_state.main = address;
+            }
+        }
+        if (g_state.main == 0) {
+            g_state.main = GetInteger(Core::FindMainModuleEntrypoint(process));
+        }
+    }
+    CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+    coop::host::PlayerReader reader(memory);
+    const auto p = reader.read_position();
+    if (!p) {
+        g_state.link.reset();
+        return std::nullopt;
+    }
+    g_state.link = std::array<float, 3>{(*p)[0], (*p)[1], (*p)[2]};
+    return std::array<float, 2>{(*p)[0], (*p)[2]};
+}
+
+// The camera's ground directions from the last frame's world-to-clip matrix
+// (row-major): clip w grows along the view (row 3), clip x to the right
+// (row 0). Nothing when there is no recent camera or it looks straight down.
+std::optional<Runner::Camera> CameraXZ() {
+    const auto frame = CoopCamera::Latest();
+    if (!frame || Clock::now() - frame->at > std::chrono::milliseconds(500)) {
+        return std::nullopt;
+    }
+    const auto& m = frame->clip_from_world;
+    const float fl = std::hypot(m[12], m[14]);
+    const float rl = std::hypot(m[0], m[2]);
+    if (fl < 1e-4f || rl < 1e-4f) {
+        return std::nullopt;
+    }
+    return Runner::Camera{m[12] / fl, m[14] / fl, m[0] / rl, m[2] / rl};
+}
+
+// warp: asks the game's own sequence for a scene change. ChangeBancOnMain
+// changes scene when Sequence_ReservedNextBanc is set (and clears it);
+// ChangeBancOnEvent also reads Sequence_ReservedNextStartPosName. The start
+// name is written first, so it is there when the scene is read.
+void Warp(Core::System& system, const std::string& scene, const std::string& start) {
+    CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+    coop::host::GameFlags flags(memory);
+    const auto banc = coop::host::flag_hash("Sequence_ReservedNextBanc");
+    const auto start_name = coop::host::flag_hash("Sequence_ReservedNextStartPosName");
+    const auto position = coop::host::flag_hash("Sequence_ReservedNextPosition");
+    const auto start_type = flags.find_type(start_name);
+    bool start_ok = start.empty();
+    if (!start.empty() && start_type == 16) {
+        start_ok = coop::host::GameFlags::set_string64_now(memory, start_name, start);
+    }
+    // A scene of the other era (X_Adult, X_Child) also asks for that age:
+    // Sequence_IsChildhood (a bool in GameDataList) is set through the game's
+    // queue before the scene change is asked, so Link loads at that age.
+    const auto childhood = coop::host::flag_hash("Sequence_IsChildhood");
+    const std::string_view name = scene;
+    std::optional<bool> child;
+    if (name.size() > 6 && name.substr(name.size() - 6) == "_Adult") {
+        child = false;
+    } else if (name.size() > 6 && name.substr(name.size() - 6) == "_Child") {
+        child = true;
+    }
+    const bool era_ok = child && coop::host::GameFlags::set_bool(memory, childhood, *child);
+    // (B022) In adult scenes, the game hides P1's minimap until HavePlayedEvent.Dm_TimeTemple_0065 is set.
+    if (child && !*child) {
+        const auto awakening = coop::host::flag_hash("HavePlayedEvent.Dm_TimeTemple_0065");
+        coop::host::GameFlags::set_bool(memory, awakening, true);
+    }
+    const bool banc_ok = coop::host::GameFlags::set_string64_now(memory, banc, scene);
+    LOG_INFO(Core,
+             "coop: test warp to {} (start {}): scene {} (type {}), start {} (type {}), "
+             "position type {}, childhood {} {} (type {})",
+             scene, start.empty() ? "-" : start, banc_ok ? "set" : "NOT set",
+             flags.find_type(banc).value_or(-1), start_ok ? "set" : "NOT set",
+             start_type.value_or(-1), flags.find_type(position).value_or(-1),
+             !child ? "-" : *child ? "child" : "adult", era_ok ? "set" : "NOT set",
+             flags.find_type(childhood).value_or(-1));
+}
+
+// wear: writes the String64 flag PlayerStatus.Equip<slot> straight into the
+// game's table. Only the flag changes (the sampler sends it in PLAYER_EQUIP,
+// so the other games' puppets wear it); this game's own Link is not changed.
+void Wear(Core::System& system, const std::string& slot, const std::string& name) {
+    const auto flag = WearFlag(slot);
+    if (!flag) {
+        return;
+    }
+    CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+    // "none" empties the flag: the piece is taken off (a mask, boots).
+    const bool ok = coop::host::GameFlags::set_string64_now(
+        memory, coop::host::flag_hash(std::string("PlayerStatus.") + *flag),
+        name == "none" ? std::string{} : name);
+    LOG_INFO(Core, "coop: test wear {} {}: {}", slot, name, ok ? "set" : "NOT set");
+}
+
+// assign: puts ITEM on ZR through the game's own Enum queue, for both ages
+// (only the one in play counts). Test only: the item must be owned to be
+// used. The menu does the same when the player picks it.
+void Assign(Core::System& system, const std::string& item) {
+    CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+    const std::uint32_t value = coop::host::flag_hash(item);
+    bool all = true;
+    for (const char* flag : {"PlayerStatus.AssignableItem.Child", "PlayerStatus.AssignableItem.Adult"}) {
+        all = coop::host::GameFlags::set_enum(memory, coop::host::flag_hash(flag), value) && all;
+    }
+    LOG_INFO(Core, "coop: test assign {}: {}", item, all ? "set" : "NOT set");
+}
+
+// setflag: this game's Int flag, or else its Bool flag, of that name to the
+// value, through the game's own queue (issue 130: shop-buy empties the kit
+// saves' Deku Shield and fills the wallet). A max-rule item lowered so stays
+// in this game (FlagWatcher max_drops_kept). Test only.
+void SetFlag(Core::System& system, const std::string& name, int value) {
+    CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+    // (rc2-auto-24: also a flag's 0xHASH, or Capacity.<ammo>, coop_test_flag_name.h; LICHII_COOP_TEST_FLAG_HASH=0 off)
+    const std::uint32_t hash =
+        CoopTestFlagName::Resolve(name, CoopTestFlagName::On()).value_or(coop::host::flag_hash(name));
+    coop::host::GameFlags flags(memory);
+    bool ok = false;
+    const char* type = "unknown";
+    if (flags.get_int(hash)) {
+        type = "int";
+        ok = coop::host::GameFlags::set_int(memory, hash, value);
+    } else if (flags.get_bool(hash)) {
+        type = "bool";
+        ok = coop::host::GameFlags::set_bool(memory, hash, value != 0);
+    }
+    LOG_INFO(Core, "coop: test setflag {} ({}) {}: {}", name, type, value, ok ? "set" : "NOT set");
+}
+
+// setenum: this game's Enum flag (a name, or 0x and its hash) to the value of
+// that name, through the game's own queue (issue 193: a Threads of Time
+// quest's step). Test only.
+void SetEnum(Core::System& system, const std::string& name, const std::string& value) {
+    CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+    std::uint32_t hash = 0;
+    if (name.size() > 2 && name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) {
+        const char* end = name.data() + name.size();
+        if (std::from_chars(name.data() + 2, end, hash, 16).ptr != end) hash = 0;
+    } else {
+        hash = coop::host::flag_hash(name);
+    }
+    const bool known = hash != 0 && coop::host::GameFlags(memory).get_enum(hash).has_value();
+    const bool ok = known && coop::host::GameFlags::set_enum(memory, hash, coop::host::flag_hash(value));
+    LOG_INFO(Core, "coop: test setenum {} {}: {}", name, value, ok ? "set" : known ? "NOT set" : "unknown");
+}
+
+// give: bombs, bow and hookshot are the item flags of each; any other name is
+// given as it is. Needs LICHII_COOP_CHEATS=1 (applied on the co-op frame, or
+// here at once when none runs: split screen, coop_test_give_now.h).
+void Give(Core::System& system, const std::string& item) {
+    std::vector<std::string> names;
+    if (item == "bombs") {
+        names = {"PouchData.Item_BombBag_Small.StockNum", "PouchData.Item_Bomb.StockNum"};
+    } else if (item == "bow") {
+        names = {"PouchData.Weapon_Range_Bow.StockNum", "PouchData.Item_Quiver_Small.StockNum",
+                 "PouchData.Item_Arrow_Normal.StockNum"};
+    } else if (item == "hookshot") {
+        names = {"PouchData.Item_Hookshot.StockNum"};
+    } else {
+        names = {item};
+    }
+    const auto known = CoopCheats::Items();
+    for (const auto& name : names) {
+        const bool listed = std::find(known.begin(), known.end(), name) != known.end();
+        if (listed && CoopCheats::On()) {
+            CoopCheats::Give(name);
+        }
+        LOG_INFO(Core, "coop: test give {}: {}", name,
+                 !CoopCheats::On() ? "NOT given (LICHII_COOP_CHEATS is off)"
+                 : listed          ? "queued"
+                                   : "NOT given (unknown item flag)");
+    }
+    if (CoopCheats::On() && CoopCheats::GiveNow()) {   // LICHII_COOP_TEST_GIVE_NOW=0: queued only (RC2)
+        CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+        coop::host::GameFlagStore store(memory);
+        LOG_INFO(Core, "coop: test give: no co-op frame applies gifts (split screen): given now");
+        CoopCheats::Apply(store);
+    }
+}
+
+void StopRunning() {
+#ifndef COOP_HOOKSHOT
+    if (g_state.running && g_state.running->controller) {
+        g_state.running->controller->SetInputInjector({});
+    }
+#endif
+    g_state.running.reset();
+}
+
+#ifdef COOP_HOOKSHOT
+// Hookshot: no pad here (the driver holds the buttons through the bridge);
+// the steps are the driver's test commands, played from this frame.
+void Begin(Core::System&, Script script) {
+    StopRunning();
+    Running r;
+    r.runner = std::make_unique<Runner>(std::move(script));
+    r.shared = std::make_shared<Shared>();
+    r.start = Clock::now();
+    LOG_INFO(Core, "coop: test commands started: {} steps", r.runner->StepCount());
+    g_state.running = std::move(r);
+}
+#else
+void Begin(Core::System& system, Script script) {
+    StopRunning();
+    auto* controller = PickController(system);
+    if (controller == nullptr) {
+        LOG_ERROR(Core, "coop: test script: no player 1 or handheld controller connected");
+        return;
+    }
+    Running r;
+    r.runner = std::make_unique<Runner>(std::move(script));
+    // sync: one file per game in LICHII_COOP_TEST_SYNC_DIR (the test runner
+    // gives every game of a run the same, empty folder).
+    if (const char* dir = std::getenv("LICHII_COOP_TEST_SYNC_DIR"); dir != nullptr && *dir != '\0') {
+        const std::filesystem::path folder(dir);
+        const std::string me = std::to_string(static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        r.runner->SetBarrier([folder, me](const std::string& name, std::uint32_t games) {
+            std::error_code ec;
+            std::filesystem::create_directories(folder, ec);
+            const auto mine = folder / (name + "." + me);
+            if (!std::filesystem::exists(mine, ec)) {
+                std::ofstream(mine) << "here\n";
+            }
+            std::uint32_t seen = 0;
+            for (const auto& e : std::filesystem::directory_iterator(folder, ec)) {
+                if (e.path().filename().string().starts_with(name + ".")) ++seen;
+            }
+            return seen >= games;
+        });
+    }
+    r.shared = std::make_shared<Shared>();
+    r.start = Clock::now();
+    r.controller = controller;
+    controller->SetInputInjector(
+        [shared = r.shared]() -> std::optional<Core::HID::InjectedInput> {
+            Output out;
+            {
+                std::lock_guard lock(shared->mutex);
+                out = shared->out;
+            }
+            Core::HID::InjectedInput in;
+            in.buttons = static_cast<Core::HID::NpadButton>(out.buttons);
+            if (out.left) {
+                in.left = Core::HID::AnalogStickState{out.left->x, out.left->y};
+            }
+            if (out.right) {
+                in.right = Core::HID::AnalogStickState{out.right->x, out.right->y};
+            }
+            return in;
+        });
+    LOG_INFO(Core, "coop: test script started: {} steps", r.runner->StepCount());
+    g_state.running = std::move(r);
+}
+#endif
+
+void CheckFile(Core::System& system) {
+    std::error_code ec;
+    const auto time = std::filesystem::last_write_time(g_state.path, ec);
+    if (ec) {
+        return;
+    }
+    const auto size = std::filesystem::file_size(g_state.path, ec);
+    if (ec || (g_state.seen && time == g_state.seen_time && size == g_state.seen_size)) {
+        return;
+    }
+    g_state.seen = true;
+    g_state.seen_time = time;
+    g_state.seen_size = size;
+    if (size == 0) {
+        return;
+    }
+    std::stringstream text;
+    {
+        std::ifstream in(g_state.path, std::ios::binary);
+        text << in.rdbuf();
+    }
+#ifdef COOP_HOOKSHOT
+    // Taken: emptied, so the driver writes the next ones (an empty file is
+    // not played).
+    std::ofstream(g_state.path, std::ios::binary | std::ios::trunc);
+#endif
+    std::string error;
+    auto script = Parse(text.str(), error);
+    if (!script) {
+        LOG_ERROR(Core, "coop: test script {}: {}", g_state.path.string(), error);
+        return;
+    }
+    Begin(system, std::move(*script));
+}
+
+} // namespace
+
+void OnFrame(Core::System& system) {
+    if (!g_state.checked_env) {
+        g_state.checked_env = true;
+        g_state.path = EnvPath();
+        if (!g_state.path.empty()) {
+#ifdef COOP_HOOKSHOT
+            constexpr const char* kWhat = "commands";
+#else
+            constexpr const char* kWhat = "script";
+#endif
+            LOG_INFO(Core, "coop: test {} file {}", kWhat, g_state.path.string());
+        }
+    }
+    if (g_state.path.empty()) {
+        return;
+    }
+    const bool quarter = g_state.check.Due(CoopEvery::NowUs());
+    if (quarter) {
+        CheckFile(system);
+    }
+    if (!g_state.running) {
+        return;
+    }
+    Running& r = *g_state.running;
+    const double now = std::chrono::duration<double>(Clock::now() - r.start).count();
+    std::vector<std::string> log;
+    const auto player = PlayerXZ(system);
+    const auto camera = CameraXZ();
+    r.runner->Advance(now, player, log, camera);
+    if (r.runner->Steering() && quarter) {
+        const auto& out = r.runner->Current();
+        LOG_INFO(Core,
+                 "coop: test steer at {:.2f} {:.2f}, camera {:.2f} {:.2f}, heading {:.2f}, "
+                 "mirror {}, stick {} {}",
+                 player ? (*player)[0] : 0.0f, player ? (*player)[1] : 0.0f,
+                 camera ? camera->forward_x : 0.0f, camera ? camera->forward_z : 0.0f,
+                 r.runner->Heading().value_or(99.0), r.runner->Mirror(),
+                 out.left ? out.left->x : 0, out.left ? out.left->y : 0);
+    }
+    for (const auto& line : log) {
+        if (line.starts_with("mark ") && g_state.link) {
+            // With the height, so a scenario can tell a rider fell off (deku-water-floor).
+            LOG_INFO(Core, "coop: test {} (Link at {:.2f} {:.2f} {:.2f})", line, (*g_state.link)[0],
+                     (*g_state.link)[1], (*g_state.link)[2]);
+        } else {
+            LOG_INFO(Core, "coop: test {}", line);
+        }
+    }
+    for (const auto& request : r.runner->TakeRequests()) {
+        if (request.kind == Kind::warp) {
+            Warp(system, request.name, request.start);
+            g_state.warp = State::PendingWarp{request.name, request.start, now, now, player};
+        } else if (request.kind == Kind::wear) {
+            Wear(system, request.start, request.name);
+        } else if (request.kind == Kind::assign) {
+            Assign(system, request.name);
+        } else if (request.kind == Kind::setflag) {
+            SetFlag(system, request.name, std::stoi(request.start));
+        } else if (request.kind == Kind::setenum) {
+            SetEnum(system, request.name, request.start);
+        } else if (request.kind == Kind::place) {
+            const bool ok = CoopBoss::MoveLink(system, g_state.main,
+                                               CoopBoss::Vec{request.at[0], request.at[1], request.at[2]});
+            LOG_INFO(Core, "coop: test place {:.2f} {:.2f} {:.2f}: {}", request.at[0], request.at[1],
+                     request.at[2], ok ? "done" : "failed");
+        } else if (request.kind == Kind::place2) {
+            CoopTestPlace2::Ask(g_state.main, request.at);  // logged here when refused, by the calc thread when done
+        } else if (request.kind == Kind::kill) {
+            CoopObjects::QueueTestKill(request.name);  // logged where it is done
+        } else if (request.kind == Kind::chat) {
+            const bool sent = CoopHook::SendChat(request.name);
+            LOG_INFO(Core, "coop: test chat '{}': {}", request.name, sent ? "sent" : "NOT sent");
+        } else {
+            Give(system, request.name);
+        }
+    }
+    // A warp is asked again every 0.5 s until Link is in that scene: the game
+    // takes the request only while an event runs (the one after a save is
+    // loaded, a talk), so a warp is best asked before the save is loaded.
+    if (g_state.warp) {
+        State::PendingWarp& w = *g_state.warp;
+        CoopHook::EmulatorMemory memory(system.ApplicationMemory(), g_state.main);
+        coop::host::PlayerReader reader(memory);
+        const auto scene = reader.read_scene();
+        if (scene && *scene == w.scene) {
+            LOG_INFO(Core, "coop: test warp done after {:.1f} s, Link at {:.2f} {:.2f}", now - w.since,
+                     player ? (*player)[0] : 0.0f, player ? (*player)[1] : 0.0f);
+            g_state.warp.reset();
+        } else if (now - w.since > kWarpGiveUpS) {
+            LOG_ERROR(Core, "coop: test warp to {} did not happen in {} s (scene {})", w.scene,
+                      kWarpGiveUpS, scene.value_or("?"));
+            g_state.warp.reset();
+        } else if (now - w.asked >= 0.5) {
+            Warp(system, w.scene, w.start);
+            w.asked = now;
+        }
+    }
+    Output out = r.runner->Current();
+    {
+        std::lock_guard lock(r.shared->mutex);
+        r.shared->out = out;
+    }
+    if (r.runner->Done()) {
+#ifdef COOP_HOOKSHOT
+        LOG_INFO(Core, "coop: test commands done");  // the driver writes "test script done"
+#else
+        LOG_INFO(Core, "coop: test script done");
+#endif
+        StopRunning();
+    }
+}
+
+} // namespace CoopTestInput
+
+#endif // LICHII_COOP

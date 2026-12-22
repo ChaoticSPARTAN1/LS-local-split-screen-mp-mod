@@ -1,0 +1,589 @@
+// Tests for the test-input script parser and stepper
+// (lichii/hook/coop_testinput.cpp). No emulator code.
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "coop_testinput.h"
+#include "coop_test_place2.h"
+
+using namespace CoopTestInput;
+
+namespace {
+
+Script Must(const char* text) {
+    std::string error;
+    auto s = Parse(text, error);
+    REQUIRE_MESSAGE(s, error);
+    return *s;
+}
+
+// The output at `t` seconds when only time matters.
+Output At(Runner& r, double t, std::vector<std::string>* log = nullptr) {
+    std::vector<std::string> ignored;
+    r.Advance(t, std::nullopt, log ? *log : ignored);
+    return r.Current();
+}
+
+double Tick(int n) {
+    return static_cast<double>(n) / kTicksPerSecond;
+}
+
+} // namespace
+
+TEST_CASE("testinput: wait, hold, press and marks in time") {
+    Runner r(Must("# load the save\n"
+                  "wait 120\n"
+                  "mark go\n"
+                  "hold LSTICK_UP+B 90   # run\n"
+                  "press a\n"
+                  "press ZR+A 10\n"));
+    std::vector<std::string> log;
+    CHECK(At(r, 0, &log).buttons == 0);
+    CHECK(log.empty());
+    const Output run = At(r, Tick(120) + 0.001, &log);
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "mark go");
+    CHECK(run.buttons == kB);
+    REQUIRE(run.left);
+    CHECK(*run.left == Stick{0, kStickMax});
+    CHECK(At(r, Tick(209)).buttons == kB);
+    CHECK(At(r, Tick(211)).buttons == kA);
+    CHECK(At(r, Tick(217)).buttons == 0);
+    CHECK(At(r, Tick(223)).buttons == (kZR | kA));
+    CHECK(At(r, Tick(233)).buttons == 0);
+    CHECK_FALSE(r.Done());
+    CHECK(At(r, Tick(243)) == Output{});
+    CHECK(r.Done());
+}
+
+TEST_CASE("testinput: a late frame skips the steps it missed, in order") {
+    Runner r(Must("wait 10\nmark a\nhold A 10\nmark b\nhold B 10\n"));
+    std::vector<std::string> log;
+    CHECK(At(r, Tick(25), &log).buttons == kB);
+    REQUIRE(log.size() == 2);
+    CHECK(log[0] == "mark a");
+    CHECK(log[1] == "mark b");
+}
+
+TEST_CASE("testinput: sticks") {
+    Runner r(Must("stick 0.5 -1 60 B\nrstick -1 0 30\nhold LSTICK_UP+LSTICK_LEFT 5\n"));
+    const Output a = At(r, 0);
+    REQUIRE(a.left);
+    CHECK(a.left->x == (kStickMax + 1) / 2);
+    CHECK(a.left->y == -kStickMax);
+    CHECK(a.buttons == kB);
+    CHECK_FALSE(a.right);
+    const Output b = At(r, Tick(61));
+    REQUIRE(b.right);
+    CHECK(b.right->x == -kStickMax);
+    CHECK_FALSE(b.left);
+    const Output c = At(r, Tick(91));
+    REQUIRE(c.left);
+    CHECK(*c.left == Stick{-kStickMax, kStickMax});
+}
+
+TEST_CASE("testinput: bad lines say where") {
+    std::string error;
+    CHECK_FALSE(Parse("wait 10\nhold Q 5\n", error));
+    CHECK(error == "line 2: unknown key Q");
+    CHECK_FALSE(Parse("wait\n", error));
+    CHECK(error.rfind("line 1:", 0) == 0);
+    CHECK_FALSE(Parse("wait 0\n", error));
+    CHECK_FALSE(Parse("wait -5\n", error));
+    CHECK_FALSE(Parse("stick 2 0 10\n", error));
+    CHECK_FALSE(Parse("stick 0 0 10 A Q\n", error));
+    CHECK_FALSE(Parse("jump 10\n", error));
+    CHECK(error == "line 1: unknown command jump");
+    CHECK_FALSE(Parse("hold A+ 5\n", error));
+    CHECK_FALSE(Parse("goto 1\n", error));
+    CHECK_FALSE(Parse("goto 1 2 0.1\n", error));
+    CHECK_FALSE(Parse("goto x 2\n", error));
+    CHECK_FALSE(Parse("toward 1 2\n", error));
+    CHECK_FALSE(Parse("  # only a comment\n\n", error));
+    CHECK(error == "no steps");
+}
+
+TEST_CASE("testinput: windows line ends") {
+    Runner r(Must("wait 5\r\npress B\r\n"));
+    CHECK(At(r, Tick(6)).buttons == kB);
+    CHECK(At(r, Tick(18)) == Output{});
+    CHECK(r.Done());
+}
+
+namespace {
+
+// A Link that walks where the stick says, through a camera turned by
+// `camera` radians and, with `mirrored`, flipped left for right. Like the
+// game's, he turns at most 8 radians a second and walks only once he faces
+// within 1 radian of the stick.
+struct FakeLink {
+    double camera = 0.0;
+    bool mirrored = false;
+    std::array<float, 2> pos{0.0f, 0.0f};
+    double facing = 0.0;
+
+    void Step(const Output& out, double dt) {
+        if (!out.left || (out.left->x == 0 && out.left->y == 0)) {
+            return;
+        }
+        const double sx = static_cast<double>(out.left->x) / kStickMax;
+        const double sy = static_cast<double>(out.left->y) / kStickMax;
+        const double mag = std::min(1.0, std::hypot(sx, sy));
+        double a = std::atan2(sy, sx) - 3.14159265358979 / 2;  // 0 = stick up
+        if (mirrored) {
+            a = -a;
+        }
+        a += camera;  // the world angle the stick asks for
+        double turn = std::remainder(a - facing, 2 * 3.14159265358979);
+        const double most = 8.0 * dt;
+        turn = std::clamp(turn, -most, most);
+        facing += turn;
+        if (std::fabs(std::remainder(a - facing, 2 * 3.14159265358979)) > 1.0) {
+            return;
+        }
+        const float nx = pos[0] + static_cast<float>(std::cos(facing) * 5.0 * mag * dt);
+        const float nz = pos[1] + static_cast<float>(std::sin(facing) * 5.0 * mag * dt);
+        if (wall && nx >= 2.0f && nx <= 2.5f && std::fabs(nz) <= 1.5f) {
+            return;  // a short wall across the way: x 2 to 2.5, z -1.5 to 1.5
+        }
+        pos = {nx, nz};
+    }
+    bool wall = false;
+};
+
+// Plays `script` at 30 frames a second for up to `seconds`.
+bool Play(Runner& r, FakeLink& link, double seconds, std::vector<std::string>& log) {
+    const double dt = 1.0 / 30;
+    for (double t = 0; t < seconds; t += dt) {
+        r.Advance(t, link.pos, log);
+        if (r.Done()) {
+            return true;
+        }
+        link.Step(r.Current(), dt);
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("testinput: goto reaches the point whatever the camera") {
+    for (const double camera : {0.0, 1.0, 2.5, -2.0}) {
+        for (const bool mirrored : {false, true}) {
+            CAPTURE(camera);
+            CAPTURE(mirrored);
+            Runner r(Must("goto 8 -6\nmark there\ngoto -3 4 0.5\n"));
+            FakeLink link{camera, mirrored};
+            std::vector<std::string> log;
+            REQUIRE(Play(r, link, 20.0, log));
+            REQUIRE(log.size() == 1);
+            CHECK(log[0] == "mark there");
+            CHECK(std::hypot(link.pos[0] + 3.0f, link.pos[1] - 4.0f) <= 0.5f);
+        }
+    }
+}
+
+TEST_CASE("testinput: a goto that cannot get there gives up and goes on") {
+    Runner r(Must("goto 100 0 1 60\nmark after\n"));
+    FakeLink link;
+    std::vector<std::string> log;
+    for (double t = 0; t < 1.5; t += 1.0 / 30) {
+        r.Advance(t, link.pos, log);  // Link never moves
+    }
+    REQUIRE(log.size() == 2);
+    CHECK(log[0] == "goto timed out at line 1");
+    CHECK(log[1] == "mark after");
+    CHECK(r.Done());
+}
+
+TEST_CASE("testinput: toward turns Link to the point for its ticks, with buttons") {
+    Runner r(Must("goto 0 5\ntoward 5 5 6 Y\n"));
+    FakeLink link{0.7, false};
+    std::vector<std::string> log;
+    const double dt = 1.0 / 30;
+    double t = 0;
+    for (; t < 10 && !r.Done(); t += dt) {
+        r.Advance(t, link.pos, log);
+        if (r.Current().buttons == kY) {
+            break;
+        }
+        link.Step(r.Current(), dt);
+    }
+    REQUIRE(r.Current().buttons == kY);
+    // The stick now walks Link along +x in the world, toward the point.
+    const auto before = link.pos;
+    for (int i = 0; i < 15; ++i) {  // he turns first, then walks
+        link.Step(r.Current(), dt);
+    }
+    const float dx = link.pos[0] - before[0];
+    const float dz = link.pos[1] - before[1];
+    CHECK(dx > 0.3f);
+    CHECK(std::fabs(dz) < 0.3f * dx);
+}
+
+TEST_CASE("testinput: goto gets round a short wall in the way") {
+    for (const double camera : {0.0, 1.2}) {
+        CAPTURE(camera);
+        Runner r(Must("goto 5 0 0.6 1200\nmark there\n"));
+        FakeLink link{camera, false};
+        link.wall = true;
+        std::vector<std::string> log;
+        REQUIRE(Play(r, link, 25.0, log));
+        REQUIRE(log.size() == 1);
+        CHECK(log[0] == "mark there");
+    }
+}
+
+TEST_CASE("testinput: goto with the game's camera, which turns behind Link as he walks") {
+    for (const bool mirrored : {false, true}) {
+        CAPTURE(mirrored);
+        Runner r(Must("goto 8 -6 0.6\nmark there\ngoto -3 4 0.6\n"));
+        FakeLink link{0.4, mirrored};
+        std::vector<std::string> log;
+        const double dt = 1.0 / 30;
+        bool done = false;
+        for (double t = 0; t < 20.0 && !done; t += dt) {
+            const double c = link.camera;
+            const double side = mirrored ? 1.0 : -1.0;  // where stick right walks
+            Runner::Camera cam{static_cast<float>(std::cos(c)), static_cast<float>(std::sin(c)),
+                               static_cast<float>(std::cos(c + side * 1.5707963)),
+                               static_cast<float>(std::sin(c + side * 1.5707963))};
+            r.Advance(t, link.pos, log, cam);
+            done = r.Done();
+            link.Step(r.Current(), dt);
+            // The camera swings round behind Link at 1.5 radians a second.
+            const double behind = std::remainder(link.facing - link.camera, 2 * 3.14159265358979);
+            link.camera += std::clamp(behind, -1.5 * dt, 1.5 * dt);
+        }
+        REQUIRE(done);
+        REQUIRE(log.size() == 1);
+        CHECK(std::hypot(link.pos[0] + 3.0f, link.pos[1] - 4.0f) <= 0.6f);
+    }
+}
+
+TEST_CASE("testinput: warp and give are handed to the hook once, in order") {
+    std::string error;
+    CHECK_FALSE(Parse("warp\n", error));
+    CHECK_FALSE(Parse("warp A B C\n", error));
+    CHECK_FALSE(Parse("give\n", error));
+    Runner r(Must("warp KakarikoVillage_Child Kakariko_WellSide\ngive bombs\nwait 10\n"
+                  "warp WaterTemple\nmark after\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].kind == Kind::warp);
+    CHECK(requests[0].name == "KakarikoVillage_Child");
+    CHECK(requests[0].start == "Kakariko_WellSide");
+    CHECK(requests[1].kind == Kind::give);
+    CHECK(requests[1].name == "bombs");
+    CHECK(r.TakeRequests().empty());
+    r.Advance(Tick(11), std::nullopt, log);
+    requests = r.TakeRequests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests[0].name == "WaterTemple");
+    CHECK(requests[0].start.empty());
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "mark after");
+}
+
+TEST_CASE("testinput: wear names a gear slot and a piece") {
+    std::string error;
+    CHECK_FALSE(Parse("wear head\n", error));
+    CHECK_FALSE(Parse("wear hat Armor_Child_Mask_Keaton\n", error));
+    CHECK(WearFlag("head") == std::optional<std::string>("EquipHeadArmor"));
+    CHECK(WearFlag("Boots") == std::optional<std::string>("EquipBoot"));
+    CHECK(WearFlag("hand") == std::optional<std::string>("EquipHandArmor"));  // the gauntlets
+    CHECK_FALSE(WearFlag("gloves"));
+    Runner r(Must("wear head Armor_Child_Mask_Keaton\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests[0].kind == Kind::wear);
+    CHECK(requests[0].start == "head");
+    CHECK(requests[0].name == "Armor_Child_Mask_Keaton");
+}
+
+TEST_CASE("testinput: a hold's mark is said halfway, with the keys still down") {
+    std::string error;
+    CHECK_FALSE(Parse("hold ZR 60 aim extra\n", error));
+    Runner r(Must("hold ZR 60 aim\nmark after\n"));
+    std::vector<std::string> log;
+    CHECK(At(r, Tick(10), &log).buttons == kZR);
+    CHECK(log.empty());
+    CHECK(At(r, Tick(31), &log).buttons == kZR);  // past halfway: the mark, ZR still held
+    CHECK(log == std::vector<std::string>{"mark aim"});
+    CHECK(At(r, Tick(40), &log).buttons == kZR);
+    CHECK(log.size() == 1);  // once
+    At(r, Tick(61), &log);
+    CHECK(log == std::vector<std::string>{"mark aim", "mark after"});
+    // A frame late past the whole hold still says it, before the next mark.
+    Runner late(Must("hold ZR 60 aim\nmark after\n"));
+    std::vector<std::string> log2;
+    At(late, Tick(100), &log2);
+    CHECK(log2 == std::vector<std::string>{"mark aim", "mark after"});
+}
+
+TEST_CASE("testinput: assign puts an item on ZR by the button enum's name (held-gear-2)") {
+    std::string error;
+    CHECK_FALSE(Parse("assign\n", error));
+    CHECK_FALSE(Parse("assign bow\n", error));  // the game's spelling only
+    CHECK_FALSE(Parse("assign Weapon_Range_Bow\n", error));
+    CHECK(AssignableItem("Bow"));
+    CHECK(AssignableItem("Hookshot"));
+    CHECK(AssignableItem("Hammer"));
+    CHECK(AssignableItem("SlingShot"));
+    CHECK_FALSE(AssignableItem("Slingshot"));
+    Runner r(Must("assign Hookshot\nmark after\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests[0].kind == Kind::assign);
+    CHECK(requests[0].name == "Hookshot");
+    CHECK(log == std::vector<std::string>{"mark after"});
+}
+
+TEST_CASE("testinput: wear SLOT none takes a piece off") {
+    Runner r(Must("wear head none\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests[0].start == "head");
+    CHECK(requests[0].name == "none");  // the emulator side writes "" for it
+}
+
+// Every input script in tools/autotest/scenarios parses (the steps files are the runner's,
+// not the emulator's), so a bad line shows here and not first in a game run.
+TEST_CASE("testinput: every autotest scenario script parses") {
+    const std::filesystem::path dir =
+        std::filesystem::path(COOP_TEST_SOURCE_DIR) / ".." / "tools" / "autotest" / "scenarios";
+    REQUIRE(std::filesystem::is_directory(dir));
+    int checked = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        if (entry.path().extension() != ".txt" || name.find(".steps.") != std::string::npos) {
+            continue;
+        }
+        std::ifstream in(entry.path(), std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string error;
+        CHECK_MESSAGE(Parse(text, error).has_value(), name << ": " << error);
+        ++checked;
+    }
+    CHECK(checked > 40);
+}
+
+TEST_CASE("testinput: chat sends the rest of the line, spaces kept") {
+    std::string error;
+    CHECK_FALSE(Parse("chat\n", error));
+    Runner r(Must("chat /teleport  Saria the  Kokiri   # a comment\nchat hello\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].kind == Kind::chat);
+    CHECK(requests[0].name == "/teleport  Saria the  Kokiri");
+    CHECK(requests[1].name == "hello");
+}
+
+TEST_CASE("testinput: place hands the hook a world point, then the script goes on (world-objects)") {
+    std::string error;
+    CHECK_FALSE(Parse("place 1 2\n", error));
+    CHECK_FALSE(Parse("place 1 2 x\n", error));
+    CHECK_FALSE(Parse("place 1 2 3 4\n", error));
+    Runner r(Must("place -37.2 109.8 13.5\nmark there\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests[0].kind == Kind::place);
+    CHECK(requests[0].at[0] == doctest::Approx(-37.2f));
+    CHECK(requests[0].at[1] == doctest::Approx(109.8f));
+    CHECK(requests[0].at[2] == doctest::Approx(13.5f));
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "mark there");
+    CHECK(r.Done());
+}
+
+TEST_CASE("testinput: kill hands the hook an actor name as written, then the script goes on (items-sync)") {
+    std::string error;
+    CHECK_FALSE(Parse("kill\n", error));
+    CHECK_FALSE(Parse("kill Enemy_Skulltula_Gold now\n", error));
+    Runner r(Must("kill Enemy_Skulltula_Gold\nmark killed\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests[0].kind == Kind::kill);
+    CHECK(requests[0].name == "Enemy_Skulltula_Gold");
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "mark killed");
+    CHECK(r.Done());
+}
+
+TEST_CASE("testinput: setflag hands the hook a flag name and a whole number (issue 130)") {
+    std::string error;
+    CHECK_FALSE(Parse("setflag\n", error));
+    CHECK_FALSE(Parse("setflag PlayerStatus.CurrentRupee\n", error));
+    CHECK_FALSE(Parse("setflag PlayerStatus.CurrentRupee lots\n", error));
+    CHECK_FALSE(Parse("setflag PlayerStatus.CurrentRupee 9 9\n", error));
+    Runner r(Must("setflag PouchData.Weapon_Shield_Deku.StockNum 0\nsetflag PlayerStatus.CurrentRupee 99\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].kind == Kind::setflag);
+    CHECK(requests[0].name == "PouchData.Weapon_Shield_Deku.StockNum");
+    CHECK(requests[0].start == "0");
+    CHECK(requests[1].name == "PlayerStatus.CurrentRupee");
+    CHECK(requests[1].start == "99");
+}
+
+TEST_CASE("testinput: setenum hands the hook an Enum flag (name or 0x hash) and a value's name (issue 193)") {
+    std::string error;
+    CHECK_FALSE(Parse("setenum\n", error));
+    CHECK_FALSE(Parse("setenum 0xdb89c1a9\n", error));
+    CHECK_FALSE(Parse("setenum 0xdb89c1a9 Step03 more\n", error));
+    Runner r(Must("setenum 0xdb89c1a9 Step03\nsetenum PlayerStatus.AssignableItem.Child Bow\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].kind == Kind::setenum);
+    CHECK(requests[0].name == "0xdb89c1a9");
+    CHECK(requests[0].start == "Step03");
+    CHECK(requests[1].kind == Kind::setenum);
+    CHECK(requests[1].name == "PlayerStatus.AssignableItem.Child");
+    CHECK(requests[1].start == "Bow");
+}
+
+TEST_CASE("test input: sync waits with every button let go until the games meet, then goes on together") {
+    std::string error;
+    auto script = Parse("press A 6\nsync title 2\npress A 6\n", error);
+    REQUIRE(script.has_value());
+    // press is a press and a release step; the sync comes after both.
+    const auto it = std::find_if((*script).steps.begin(), (*script).steps.end(),
+                                 [](const Step& s) { return s.kind == Kind::sync; });
+    REQUIRE(it != (*script).steps.end());
+    CHECK(it->ticks == 2u);
+    CHECK(it->mark == "title");
+    Runner r(std::move(*script));
+    bool met = false;
+    int asked = 0;
+    r.SetBarrier([&](const std::string& name, std::uint32_t games) {
+        ++asked;
+        CHECK(name == "title");
+        CHECK(games == 2u);
+        return met;
+    });
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    r.Advance(1.0, std::nullopt, log);  // the first press is over: waiting at sync
+    CHECK(r.Current().buttons == 0u);
+    CHECK(asked > 0);
+    r.Advance(30.0, std::nullopt, log);  // still waiting, however long
+    CHECK(r.Current().buttons == 0u);
+    met = true;
+    log.clear();
+    r.Advance(30.5, std::nullopt, log);
+    CHECK(std::find(log.begin(), log.end(), "sync title passed") != log.end());
+    CHECK(r.Current().buttons != 0u);  // the press after it, starting now
+    std::string bad;
+    CHECK_FALSE(Parse("sync title 9\n", bad).has_value());
+    CHECK_FALSE(Parse("sync title\n", bad).has_value());
+}
+
+// Bug ledger #4 (sak12): player 2 is put on dry ground before each item cell (`place2`, coop_test_place2.h).
+TEST_CASE("testinput: place2 hands the hook player 2's world point, and place stays player 1's (bug 4, sak12)") {
+    std::string error;
+    CHECK_FALSE(Parse("place2 1 2\n", error));
+    CHECK_FALSE(Parse("place2 1 2 x\n", error));
+    CHECK_FALSE(Parse("place2 1 2 3 4\n", error));
+    CHECK(error.find("place2 X Y Z") != std::string::npos);
+    Runner r(Must("place2 -0.75 110.6 -12.09\nplace -37.2 109.8 13.5\nmark there\n"));
+    std::vector<std::string> log;
+    r.Advance(0.0, std::nullopt, log);
+    const auto requests = r.TakeRequests();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].kind == Kind::place2);
+    CHECK(requests[0].at[0] == doctest::Approx(-0.75f));
+    CHECK(requests[0].at[1] == doctest::Approx(110.6f));
+    CHECK(requests[0].at[2] == doctest::Approx(-12.09f));
+    CHECK(requests[1].kind == Kind::place);
+    CHECK(requests[1].at[0] == doctest::Approx(-37.2f));
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "mark there");
+    CHECK(r.Done());
+}
+
+TEST_CASE("testinput: PLACE2 in capitals is the same step, Place2 too") {
+    std::string error;
+    const auto a = Parse("PLACE2 1 2 3\n", error);
+    REQUIRE(a);
+    REQUIRE(a->steps.size() == 1);
+    CHECK(a->steps[0].kind == Kind::place2);
+    const auto b = Parse("Place2 1 2 3\n", error);
+    REQUIRE(b);
+    CHECK(b->steps[0].kind == Kind::place2);
+}
+
+TEST_CASE("place2: the switch is on unless LICHII_COOP_TEST_PLACE2 is exactly 0") {
+    using namespace CoopTestPlace2;
+    CHECK(OnFrom(nullptr));
+    CHECK(OnFrom("1"));
+    CHECK(OnFrom(""));
+    CHECK_FALSE(OnFrom("0"));
+}
+
+TEST_CASE("place2: the seat pick is player 2's seat, never player 3's, and waits while it is made") {
+    using namespace CoopTestPlace2;
+    CHECK(ActorOf({}).why == Why::no_seat);
+    const Seat only3[] = {{2, 0x9000}};
+    CHECK(ActorOf(only3).why == Why::no_seat);
+    const Seat making[] = {{1, 0}, {2, 0x9000}};
+    CHECK(ActorOf(making).why == Why::not_made);
+    const Seat both[] = {{2, 0x9000}, {1, 0x8000}};
+    const Pick p = ActorOf(both);
+    CHECK(p.why == Why::ok);
+    CHECK(p.actor == 0x8000);
+}
+
+TEST_CASE("place2: the ask is refused when off, on a bad point, or before the game's main is known") {
+    using namespace CoopTestPlace2;
+    CHECK(Check(true, 0x1000, -0.75f, 110.6f, -12.09f) == Why::ok);
+    CHECK(Check(false, 0x1000, -0.75f, 110.6f, -12.09f) == Why::off);
+    CHECK(Check(true, 0, -0.75f, 110.6f, -12.09f) == Why::no_main);
+    CHECK(Check(true, 0x1000, std::nanf(""), 110.6f, -12.09f) == Why::bad_point);
+    CHECK(Check(true, 0x1000, 1.0f, INFINITY, 1.0f) == Why::bad_point);
+    CHECK(Check(true, 0x1000, 1.0f, 2.0f, 2.0e6f) == Why::bad_point);
+}
+
+TEST_CASE("place2: only an actor in play is moved") {
+    using namespace CoopTestPlace2;
+    const Pick ok{Why::ok, 0x8000};
+    CHECK(AfterPick(ok, true, kStatePresent) == Why::ok);
+    CHECK(AfterPick(ok, true, 3) == Why::gone);
+    CHECK(AfterPick(ok, false, kStatePresent) == Why::gone);
+    CHECK(AfterPick(Pick{Why::not_made, 0}, true, kStatePresent) == Why::not_made);
+}
+
+TEST_CASE("place2: its log line never reads as the place step's own line") {
+    using namespace CoopTestPlace2;
+    const std::string moved = Line(Why::ok, -0.75f, 110.6f, -12.09f);
+    CHECK(moved == "coop: test P2 place -0.75 110.60 -12.09: moved");
+    CHECK(moved.find("coop: test place") == std::string::npos);  // warp-test wt-steps.sh greps that for `place`
+    CHECK(Line(Why::no_seat, 1, 2, 3) == "coop: test P2 place 1.00 2.00 3.00: there is no player 2 (nobody joined)");
+    for (const Why w : {Why::ok, Why::off, Why::bad_point, Why::no_main, Why::no_seat, Why::not_made, Why::gone,
+                        Why::not_written})
+        CHECK(Text(w) != "?");
+}

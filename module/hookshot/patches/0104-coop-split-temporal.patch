@@ -1,0 +1,82 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0104 on Longshot v3.0.0, was patch 0027 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0027"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+
+Co-op split screen: the temporal upscalers take the view's
+ shift for what it is, not jitter
+
+oot-remake-multiplayer's patch 0027 (renderer only, gpu/vk; with 0026). DRAFT, not built. Split screen puts the scene's
+view into its part of the picture through the projection's third column (patch 0026), where the temporal chain reads
+the camera's jitter; AMD FSR 4 then moved the picture back by the shift (seen 2026-11-16: a black band). The chain now
+asks the co-op module (hos_coop_local_view_shift, found as the drawing exports are) and takes the shift off the jitter.
+One view only: two views in one frame (player 2's) need the two-camera chain (PLAN-local-splitscreen.md "Phase 3b").
+---
+diff --git a/gpu/vk/vk_coop.cpp b/gpu/vk/vk_coop.cpp
+index d3a2673270a892980f319abe061397193ee97996..e868ef4adf107b9aeac059d1b10680160f0ee174 100644
+--- a/gpu/vk/vk_coop.cpp
++++ b/gpu/vk/vk_coop.cpp
+@@ -251,4 +251,27 @@ bool menu_picture(int tab, HosCoopMenuPicture *out, const float window[4], float
+     return out->live || out->shapes_n > 0;
+ }
+ 
++// (patch 0027) The module's split-screen shift, looked for as the drawing exports are (every 60 asks until found)
++bool scene_shift(float out[2]) {
++    using shift_fn = void (*)(float out[2]);
++    static std::atomic<shift_fn> fn{nullptr};
++    static std::atomic<int> wait{0};
++    out[0] = out[1] = 0.0f;
++    shift_fn f = fn.load(std::memory_order_acquire);
++    if (!f && wait.fetch_sub(1, std::memory_order_relaxed) <= 0) {
++        wait.store(60, std::memory_order_relaxed);
++#ifdef _WIN32
++        HMODULE m = GetModuleHandleA("hookshot_coop.dll");
++        f = m ? (shift_fn)(void *)GetProcAddress(m, "hos_coop_local_view_shift") : nullptr;
++#else
++        void *m = dlopen("hookshot_coop.so", RTLD_NOW | RTLD_NOLOAD);
++        f = m ? (shift_fn)dlsym(m, "hos_coop_local_view_shift") : nullptr;
++#endif
++        if (f) fn.store(f, std::memory_order_release);
++    }
++    if (!f) return false;
++    f(out);
++    return out[0] != 0.0f || out[1] != 0.0f;
++}
++
+ }  // namespace mkwvk::coop
+diff --git a/gpu/vk/vk_coop.h b/gpu/vk/vk_coop.h
+index 449e94f3cd64b12753234064c1cda42eb392ec67..12042fc9fedb9ae9c6d51b4ae4bf9f985852f009 100644
+--- a/gpu/vk/vk_coop.h
++++ b/gpu/vk/vk_coop.h
+@@ -36,5 +36,8 @@ bool keys_taken();
+ /// (patch 0019) The picture beside the tab's page (hos_coop_menu_picture.h), told where its square is (fractions of the
+ /// window) and the window's aspect; false: none (an older module, or none now)
+ bool menu_picture(int tab, HosCoopMenuPicture *out, const float window[4], float aspect);
++/// (oot-remake-multiplayer, patch 0027) Split screen: the clip-space centre the module put the scene's view at (its
++/// export hos_coop_local_view_shift, patch 0026's hos_coop_local_views.h); false and 0 0 with no module or no split
++bool scene_shift(float out[2]);
+ 
+ }  // namespace mkwvk::coop
+diff --git a/gpu/vk/vk_temporal.cpp b/gpu/vk/vk_temporal.cpp
+index fc8ebe0a441b3ae6fa4c39555a10a6ea87451852..f703a520599d299b1adc592918a563ef94dea009 100644
+--- a/gpu/vk/vk_temporal.cpp
++++ b/gpu/vk/vk_temporal.cpp
+@@ -50,6 +50,7 @@
+ // in it); =alternate: every other frame the game's own upscale (a test's reference beside the engine's). (The names are
+ // DLSS's from before FSR came: they apply to every engine of the chain, FSR 3.1 on it too.)
+ #include "vk_temporal.h"
++#include "vk_coop.h"   // (oot-remake-multiplayer, patch 0027: split screen's shift)
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -966,6 +967,12 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
+     std::memcpy(k.projection, c + 0x70 / 4, sizeof k.projection);   // (the block's projection, after the view-projection)
+     // (the offset sead's projection gave the frustum, in its third column: 2 * offset, which moves the picture by -that)
+     k.jitter[0] = -c[0x78 / 4], k.jitter[1] = -c[0x88 / 4];
++    {   // (oot-remake-multiplayer, patch 0027) Split screen moves the scene's view into its part of the picture through the
++        // same column (patch 0026: P[0][2] - cx, P[1][2] - cy): that is no jitter, so it is taken back off here, or the
++        // engine would move the picture back by it (seen: a black band the width of the shift)
++        float shift[2];
++        if (coop::scene_shift(shift)) k.jitter[0] -= shift[0], k.jitter[1] -= shift[1];
++    }
+     // (its planes and field of view, for an engine that wants them (FSR's depth heuristics): an OpenGL-style projection, depth
+     // -1 to 1, P[2][2] = -(f + n) / (f - n) and P[2][3] = -2fn / (f - n); 0 when they do not read as one)
+     const float p11 = c[0x84 / 4], p22 = c[0x98 / 4], p23 = c[0x9c / 4];

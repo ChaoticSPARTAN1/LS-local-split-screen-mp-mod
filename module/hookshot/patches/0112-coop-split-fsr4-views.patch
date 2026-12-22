@@ -1,0 +1,177 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0112 on Longshot v3.0.0, was patch 0035 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0035"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+
+Co-op split screen: AMD FSR 4 keeps a context and history per
+ view
+
+oot-remake-multiplayer's patch 0035 for Longshot v3.0.0-rc.4 (renderer only; DRAFT, not built). With two players'
+views in one picture each view is its own upscale with its own camera: one AMD FSR 4 context per view, so neither
+view's history is disturbed by the other's. fsr4_view(v) picks the view for the next calls; one view uses the first,
+as before. gpu/vk/split_views.h: the chain's per-view rules (view of a scene draw, parts of the picture, per-view
+history reset), plain logic; vk_temporal.cpp's use of them is the next patch (PLAN-local-splitscreen.md "Shippable split").
+---
+diff --git a/gpu/vk/split_views.h b/gpu/vk/split_views.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ac0a414c8df5d516a3ddaf74500637a5f2e145d
+--- /dev/null
++++ b/gpu/vk/split_views.h
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// (oot-remake-multiplayer, split screen; for Longshot's gpu/vk, a follow-up patch to 0027) Two views in one picture: the
++// rules the temporal chain keeps per view, as plain logic (no Vulkan), so they can be tested alone.
++//
++// What the game gives the renderer per frame, once it draws each player's world with its own viewport (the shippable
++// split, PLAN-local-splitscreen.md "Shippable split"): a scene draw per view, each into its own colour target or its own
++// part of one, at the view's size (seen 2026-11-16: the split world's scene was 768 x 864 where the whole one is
++// 1536 x 864), and a gameplay upscale per view. The chain then:
++// - takes one camera per view (not "the largest of the frame"), matched to the view by the scene target it drew into
++//   (and the part of it, its viewport);
++// - upscales each view into its own rect of the picture (not over the whole picture);
++// - keeps one engine history per view (AMD FSR 4: a context per view), reset on that view's own camera cut only.
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++namespace split_views {
++
++inline constexpr int kViews = 2;
++
++// A part of the picture, in output pixels.
++struct Rect {
++    uint32_t x = 0, y = 0, w = 0, h = 0;
++    bool operator==(const Rect&) const = default;
++};
++
++// The views' parts of a picture ow x oh: side by side or stacked, the second getting the odd pixel, as the module's
++// CoopLocalLayout::Place.
++inline std::array<Rect, kViews> Parts(uint32_t ow, uint32_t oh, bool stacked) {
++    if (stacked) return {Rect{0, 0, ow, oh / 2}, Rect{0, oh / 2, ow, oh - oh / 2}};
++    return {Rect{0, 0, ow / 2, oh}, Rect{ow / 2, 0, ow - ow / 2, oh}};
++}
++
++// One frame's scene draw as the chain sees it: the colour target (any id, the Texture pointer), its viewport's x and y.
++struct SceneDraw {
++    uint64_t target = 0;
++    float vx = 0, vy = 0;
++};
++
++// Which view a scene draw is: the module says how many views and how they are laid out; a draw is the view whose part
++// its viewport starts in (one target), or, with a target per view, the order the targets were first seen in.
++class Slots {
++public:
++    // A new frame: views 1 or 2, the layout, the scene size (the whole one, where a view's viewport is a part of it).
++    void Frame(int views, bool stacked, uint32_t scene_w, uint32_t scene_h) {
++        views_ = views < 1 ? 1 : views > kViews ? kViews : views;
++        stacked_ = stacked, w_ = scene_w, h_ = scene_h;
++    }
++    // The view (0, 1) a scene draw is, or -1 when it is none of them (a third target).
++    int Of(const SceneDraw& d) {
++        if (views_ == 1) return 0;
++        if (targets_[0] == 0) targets_[0] = d.target;
++        if (d.target == targets_[0]) {   // (one target for both views, or view 0's own: by where its viewport starts)
++            const bool second = stacked_ ? d.vy >= h_ * 0.5f - 0.5f : d.vx >= w_ * 0.5f - 0.5f;
++            return second ? 1 : 0;
++        }
++        if (targets_[1] == 0) targets_[1] = d.target;   // (a target per view: the other one is view 1)
++        return d.target == targets_[1] ? 1 : -1;
++    }
++    void Forget() { targets_ = {}; }   // (the targets were made again: a resize, a scene change)
++
++private:
++    int views_ = 1;
++    bool stacked_ = false;
++    uint32_t w_ = 0, h_ = 0;
++    std::array<uint64_t, kViews> targets_{};
++};
++
++// A view's history: reset when its camera jumps (a cut), when the layout or the view's size changed, or on its first frame.
++struct History {
++    float last_vp[16]{};
++    uint32_t w = 0, h = 0;
++    bool have = false;
++    // The view's view-projection and size this frame: true when the engine must start a new history for this view only.
++    bool Reset(const float vp[16], uint32_t rw, uint32_t rh, float cut = 0.5f) {
++        bool reset = !have || rw != w || rh != h;
++        if (!reset) {
++            float d = 0;
++            for (int i = 0; i < 16; i++) d = std::fmax(d, std::fabs(vp[i] - last_vp[i]));
++            reset = d > cut;   // (a camera cut: a view-projection that moved this far in one frame)
++        }
++        for (int i = 0; i < 16; i++) last_vp[i] = vp[i];
++        w = rw, h = rh, have = true;
++        return reset;
++    }
++};
++
++}  // namespace split_views
+diff --git a/gpu/vk/vk_fsr4.cpp b/gpu/vk/vk_fsr4.cpp
+index b38a174cce996b99562816c4e4ea3dd1ba831ee4..0a0db6f9fc95e3c33fb4efe6c1efd8f6e06dc194 100644
+--- a/gpu/vk/vk_fsr4.cpp
++++ b/gpu/vk/vk_fsr4.cpp
+@@ -130,9 +130,12 @@ struct State {
+     uint64_t evals = 0;
+     int told_resets = 0;
+ };
++// (oot-remake-multiplayer, split screen) One state, and so one context and history, per view: the temporal chain picks the
++// view before it calls the engine (fsr4_view); one view, as before, uses the first.
++int g_view = 0;
+ State& st() {
+-    static State& s = *new State;   // (never destroyed: lib()'s note)
+-    return s;
++    static State* s = new State[2];   // (never destroyed: lib()'s note)
++    return s[g_view];
+ }
+ 
+ void on_message(uint32_t type, const wchar_t* message) {
+@@ -1103,11 +1106,15 @@ bool unit_exposure(VkCommandBuffer cmd, TemporalImage& out) {
+ bool start() { return load(); }
+ 
+ void release() {
+-    State& s = st();
+-    if (!s.context) return;
+-    std::shared_ptr<Context> old = std::move(s.context);
+-    temporal_later([old] {});   // (destroyed with the last copy, a few frames on: recorded dispatches may still use it)
+-    s.context.reset();
++    const int was = g_view;
++    for (g_view = 0; g_view < 2; g_view++) {   // (split screen: every view's context goes)
++        State& s = st();
++        if (!s.context) continue;
++        std::shared_ptr<Context> old = std::move(s.context);
++        temporal_later([old] {});   // (destroyed with the last copy, a few frames on: recorded dispatches may still use it)
++        s.context.reset();
++    }
++    g_view = was;
+ }
+ 
+ int prepare(VkCommandBuffer, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, bool /*native_aa*/,
+@@ -1216,6 +1223,7 @@ const TemporalEngine kEngine{"AMD FSR 4", "FSR", start, prepare, evaluate, relea
+ 
+ bool fsr4_built() { return true; }
+ const TemporalEngine* fsr4_engine() { return &kEngine; }
++void fsr4_view(int view) { g_view = view == 1 ? 1 : 0; }
+ 
+ void fsr4_probe() {
+     if (fsr4_why() != FSR_OK || g_why.load(std::memory_order_relaxed) >= 0 || !dev.device) return;
+@@ -1239,6 +1247,7 @@ bool fsr4_wants_descriptor_buffer() {
+ 
+ bool fsr4_built() { return false; }
+ const TemporalEngine* fsr4_engine() { return nullptr; }
++void fsr4_view(int) {}
+ void fsr4_probe() {}
+ void fsr4_close() {}
+ bool fsr4_wants_descriptor_buffer() { return false; }
+diff --git a/gpu/vk/vk_fsr4.h b/gpu/vk/vk_fsr4.h
+index 6b8887aff6b788d9fec15b064bcb86c9fb1e8baa..cb8a41758b3b9612582de39fd193d0ce9413c8f2 100644
+--- a/gpu/vk/vk_fsr4.h
++++ b/gpu/vk/vk_fsr4.h
+@@ -24,5 +24,8 @@ void fsr4_close();
+ bool fsr4_wants_descriptor_buffer();
+ /// FSR 4 as the temporal upscaler's engine (FSR 4 and its native AA on the Upscaler row); nullptr in a build without it
+ const TemporalEngine* fsr4_engine();
++/// (oot-remake-multiplayer, split screen) The view (0, 1) the next prepare / evaluate / memory is for: each view keeps its
++/// own context and history. Called by the temporal chain with its lock held; 0 when there is one view
++void fsr4_view(int view);
+ 
+ }  // namespace mkwvk

@@ -1,0 +1,80 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0116 on Longshot v3.0.0, was patch 0039 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0039"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+
+Co-op split screen: the scene objects' per-view records for
+ every player's view
+
+oot-remake-multiplayer's patch 0039 for Longshot v3.0.0-rc.4 (lift only; after 0038; DRAFT, not built). With 0038 the
+world's scene renderer has a slot per view, but one set of scene objects is still made for one view: f_80ded490
+(main+0xdcd490) builds their descriptor with a view count of 1 (`mov x9, #0x100000000` at main+0xdcd508, stored at
+sp+28 = descriptor+20), f_80deeb90 hands it to each object (f_80df0000 / f_80dee140: descriptor+32), and f_8051c740
+sizes the object's per-view records as count * 256 bytes ([object+64]). Drawing slot 1 then reads record 1 past the
+end (f_8009bb80, main+0x7dcc4 / 0x7e3a4): a garbage pointer, the picture freezes, memory grows, the workers crash
+(seen on rc.4, round R2 and probe E16, 2026-11-16). C after that move makes the count hos_coop_split_views() (patch
+0038, HOS_COOP_SPLIT_VIEWS 2 to 4) when it is set. Unset: the game as shipped.
+---
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index fd3365abc2372d1a0c4ff9f36d57ade9c3c07991..bdb2dfc6867f59e5bfeb950b10624c5202ef0535 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -73,6 +73,8 @@ def install(lifter, img, build_id):
+     coop_local_views.install(lifter, img, build_id)
+     import coop_local_slots   # (patch 0038: split screen, a scene renderer slot per player's view)
+     coop_local_slots.install(lifter, img, build_id)
++    import coop_local_object_views   # (patch 0039: split screen, scene objects' records for each player's view)
++    coop_local_object_views.install(lifter, img, build_id)
+     import coop_actor_lift   # (patch 0007: enemies, breakables, drops, projectiles)
+     coop_actor_lift.install(lifter, img, build_id)
+     import coop_puppet_guard   # (patch 0002: the other players' Link)
+diff --git a/nx2/coop_local_object_views.py b/nx2/coop_local_object_views.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..35f73fbf1ebae45520ae661a4a8f8bd1be1a6ae1
+--- /dev/null
++++ b/nx2/coop_local_object_views.py
+@@ -0,0 +1,46 @@
++"""Co-op split screen: scene objects made with a per-view record for each player's view (oot-remake-multiplayer's patch
++0039, after 0038; its PLAN-local-splitscreen.md "E16 result").
++
++f_80ded490 (main+0xdcd490) makes a set of scene objects (an owner of 0x2b30 bytes, its constructor main+0xdcd650, set
++up by main+0xdceb90) from a descriptor on its stack whose view count (sp+28) is the constant 1:
++`mov x9, #0x100000000` at main+0xdcd508, then `stp x9, x10, [sp, #24]`. Each object's per-view records ([object+64],
++256 bytes each, sized by main+0x4fc740) are made for that count, so with a second scene renderer slot (patch 0038)
++the draw of slot 1 reads record 1 past the end of the array.
++
++After that move, the count (x9's high word) becomes hos_coop_split_views() (host/coop_bridge.c, patch 0038:
++HOS_COOP_SPLIT_VIEWS, 0 when unset) when it is 2 to 4: off by default, and then the game is as shipped. Words and
++build id are checked.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++SITE = 0xdcd508
++WORDS = (0xa900a7f4, 0xd2c00029, 0x52800102)   # stp x20, x9, [sp, #8]; mov x9, #0x100000000; mov w2, #8
++FUNCTION = 0xdcd490
++TEXT = ("{ extern int hos_coop_split_views(void); const int _v = hos_coop_split_views(); "
++        "if (_v >= 2 && _v <= 4 && c->x[9] == 0x100000000ull) c->x[9] = (uint64_t)_v << 32; }"
++        "   /* (nx2/coop_local_object_views.py: scene objects' records for each player's view) */")
++
++
++def _word(img, pc):
++    try:
++        return img.word(pc)
++    except Exception:
++        return None
++
++
++def install(lifter, img, build_id):
++    """The site into lifter.after; nothing when the build or a word differs. Returns 1 when it went in."""
++    if build_id != BUILD_ID:
++        print("co-op local object views: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    pc = MAIN + SITE
++    have = [_word(img, pc - 4), _word(img, pc), _word(img, pc + 4)]
++    if have != list(WORDS):
++        print("co-op local object views: main+%#x holds %s, not %s: left out" % (
++            SITE, " ".join("?" if w is None else "%08x" % w for w in have), " ".join("%08x" % w for w in WORDS)))
++        return 0
++    lifter.after[pc] = (lifter.after[pc] + "\n" if pc in lifter.after else "") + TEXT
++    lifter.no_local.add(MAIN + FUNCTION)
++    print("co-op local object views: the scene objects' view count at main+%#x" % SITE)
++    return 1

@@ -1,0 +1,185 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0103 on Longshot v3.0.0, was patch 0026 on v3.0.0-rc.4.
+Comments in the code below keep the OLD number ("patch 0026"); on v3 the multiplayer mod's own 0024-0033 are other patches.
+
+Co-op split screen: each view in its own part of the picture
+
+oot-remake-multiplayer's patch 0026 (after 0024). DRAFT, not built yet. The game's own viewport (the world layer's
+rect and sead::Viewport) does not move the picture on Longshot rc.3 (seen 2026-11-16). C after the gameplay view
+build's ratio load (main+0x4c5334, after nx2/oot_wide.py's own C) lets the co-op module give the view's own ratio (the
+projection and culling then have the view's shape), and C after the uniform-buffer fill's projection-row loads
+(main+0x6bc708, +0x6bcf8c, +0x6bcf9c, after nx2/oot_jitter.py's jitter) lets it squeeze a view's rows into its rect,
+in the GPU's copy only. host/hos_coop_local_views.h: the module's optional exports; hos_coop_local_view_shift for
+the renderer (found by gpu/vk itself, patch 0027). Without the module or the exports: the game as shipped.
+---
+diff --git a/host/coop_bridge.c b/host/coop_bridge.c
+index 72a98f78414d735e656b5c697effcedee99c698e..4fec39fc443c10c3d95ca1283316350422854b49 100644
+--- a/host/coop_bridge.c
++++ b/host/coop_bridge.c
+@@ -10,6 +10,7 @@
+ #include "hos_coop_view.h"   /* (oot-remake-multiplayer, patch 0019) */
+ #include "control.h"         /* (the Insert menu's settings, as the control bridge has them) */
+ #include "hos_coop_local.h"  /* (oot-remake-multiplayer, patch 0024) */
++#include "hos_coop_local_views.h"   /* (oot-remake-multiplayer, patch 0026) */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -96,6 +97,8 @@ static int (*coop_pause_page)(void);
+ static hos_coop_local_ctl_fn coop_local_ctl;   /* (optional, patch 0024: local pads, nx2/coop_local_pad.py) */
+ static hos_coop_local_turn_fn coop_local_turn; /* (optional, patch 0024: a local player's sticks, the same file) */
+ static hos_coop_local_hud_fit_fn coop_local_hud; /* (optional, patch 0024: the HUD in player 1's view) */
++static hos_coop_local_view_ratio_fn coop_view_ratio;   /* (optional, patch 0026: split screen, nx2/coop_local_views.py) */
++static hos_coop_local_view_rows_fn coop_view_rows;
+ /* Bytes for the next call's pointers: in the game's stack between the call's stack words (bridge_call's sp + 32) and the
+    hook's own sp, which the called function does not touch (it only writes below its sp): [sp - 0x1c0, sp - 0xc0). x8,
+    where a function puts a result it returns in memory, is [sp - 0xb0, sp - 0x30) (bridge_call). */
+@@ -210,6 +213,8 @@ static void load(void) {
+     coop_local_ctl = (hos_coop_local_ctl_fn)(void *)GetProcAddress(m, "hos_coop_local_ctl");
+     coop_local_turn = (hos_coop_local_turn_fn)(void *)GetProcAddress(m, "hos_coop_local_turn");
+     coop_local_hud = (hos_coop_local_hud_fit_fn)(void *)GetProcAddress(m, "hos_coop_local_hud_fit");
++    coop_view_ratio = (hos_coop_local_view_ratio_fn)(void *)GetProcAddress(m, "hos_coop_local_view_ratio");
++    coop_view_rows = (hos_coop_local_view_rows_fn)(void *)GetProcAddress(m, "hos_coop_local_view_rows");
+     if (!start || !coop_frame || !coop_hold || !coop_stop) {
+         hos_log("coop: %s lacks an export: co-op off", path);
+         __atomic_store_n(&state, 3, __ATOMIC_RELEASE);
+@@ -293,6 +298,14 @@ uint64_t hos_coop_local_pad(uint64_t component, uint64_t manager, uint64_t contr
+ void hos_coop_local_sticks(uint64_t component, float a[2], float b[2]) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_local_turn) coop_local_turn(component, a, b);
+ }
++/* nx2/coop_local_views.py (patch 0026): the gameplay view's ratio, and a view's projection rows (hos_coop_local_views.h) */
++void hos_coop_local_ratio(uint64_t projection, uint64_t camera, float *ratio) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_view_ratio) coop_view_ratio(projection, camera, ratio);
++}
++void hos_coop_local_rows(uint64_t view, float *r0, float *r1, const float *r3, int site) {
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_view_rows) coop_view_rows(view, r0, r1, r3, site);
++}
++
+ /* nx2/coop_local_pad.py: the HUD canvas's projection rows (hos_coop_local.h hos_coop_local_hud_fit_fn) */
+ void hos_coop_local_hud(uint64_t canvas, float r0[4], float r1[4]) {
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2 && coop_local_hud) coop_local_hud(canvas, r0, r1);
+diff --git a/host/hos_coop_local_views.h b/host/hos_coop_local_views.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5d2004fd954bc5c3e42432aced09a6706332f84
+--- /dev/null
++++ b/host/hos_coop_local_views.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++   Co-op split screen: each view in its own part of the picture (oot-remake-multiplayer, PLAN-local-splitscreen.md
++   "Game-side split"; our patch 0026). nx2/coop_local_views.py puts C after the gameplay view build's ratio load and
++   after the uniform-buffer fill's projection-row loads (where nx2/oot_jitter.py adds the upscalers' jitter); the C asks
++   host/coop_bridge.c, which asks the module's optional exports below on the game's thread. A module without them: the
++   game as shipped. The same file is in Hookshot's host/ through our patch and in our repository (hookshot/src). Plain C. */
++#ifndef HOS_COOP_LOCAL_VIEWS_H
++#define HOS_COOP_LOCAL_VIEWS_H
++#include <stdint.h>
++
++/* The gameplay view's camera ratio, about to go into `projection` (+0xb0): the module may change *ratio (the view's
++   own shape, for the projection and culling). */
++typedef void (*hos_coop_local_view_ratio_fn)(uint64_t projection, uint64_t camera, float *ratio);
++
++/* A view's projection rows as the uniform buffers will get them (row 0, row 1, the w row; any may be 0 at a site that
++   has not loaded it). site 0: the view-projection block (all three), 1: the second block's row 0, 2: its row 1. The
++   module may change r0 / r1 in place (the view into its rect). */
++typedef void (*hos_coop_local_view_rows_fn)(uint64_t view, float *r0, float *r1, const float *r3, int site);
++
++/* (for the renderer: AMD FSR 4 must not take the shift for jitter) The clip-space centre the module puts the scene's
++   view at, x then y; 0 0 when none. The module's optional export hos_coop_local_view_shift, found by the renderer
++   itself (gpu/vk/vk_coop.cpp, as the drawing exports; patch 0027 for gpu/vk/vk_temporal.cpp). */
++typedef void (*hos_coop_local_view_shift_fn)(float out[2]);
++
++#endif
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+index 3e8369e8bf87652f539e86eca18f410f80793b2c..ad11ebf4b6249ccb6ddd054ebc5f1fd1901a537e 100644
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -69,6 +69,8 @@ def install(lifter, img, build_id):
+     coop_local_wraps.install(lifter, img, build_id)
+     import coop_local_pad   # (patch 0024: each local player's Link reads its own controller)
+     coop_local_pad.install(lifter, img, build_id)
++    import coop_local_views   # (patch 0026: split screen, each view in its own part of the picture)
++    coop_local_views.install(lifter, img, build_id)
+     import coop_actor_lift   # (patch 0007: enemies, breakables, drops, projectiles)
+     coop_actor_lift.install(lifter, img, build_id)
+     import coop_puppet_guard   # (patch 0002: the other players' Link)
+diff --git a/nx2/coop_local_views.py b/nx2/coop_local_views.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba77e670a318c078f2efd27223c230dd47f9fcad
+--- /dev/null
++++ b/nx2/coop_local_views.py
+@@ -0,0 +1,77 @@
++"""Co-op split screen: each view in its own part of the picture (oot-remake-multiplayer's patch 0026, after 0024; its
++PLAN-local-splitscreen.md "Game-side split"). C after a few of the game's instructions (a64_lift.py Lifter.after),
++calling host/coop_bridge.c, which asks the co-op module (host/hos_coop_local_views.h).
++
++Two places, so a view is framed as a picture of its own shape:
++- The CPU's projection. The gameplay view build (main+0x4c48c0) copies its camera's ratio (ldr s0, [x19, #0x140] at
++  main+0x4c5334) into the projection (x20, +0xb0), which the projection matrix and the culling read. After that load
++  (and after nx2/oot_wide.py's own C there), hos_coop_local_ratio may give the ratio of the view's part instead.
++- The GPU's copy. The uniform-buffer fill (main+0x6bc520) loads each view's projection rows (the view x28, its rows at
++  +0x1a8) at the three places nx2/oot_jitter.py adds the upscalers' jitter. After those loads (and after the jitter's
++  C), hos_coop_local_rows may squeeze rows 0 and 1 into the view's rect (clip x' = fw * x + cx * w, the same for y).
++  The game's cameras and CPU work keep the projection as the first place made it.
++Without the module, or with its answer unchanged, the game as shipped. Every site's words and the build id are checked.
++"""
++
++MAIN = 0x80020000
++BUILD_ID = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"
++
++# (main offset, the words before / at / after the site, the C after it)
++_ROWS = ("{ extern void hos_coop_local_rows(uint64_t view, float *r0, float *r1, const float *r3, int site); "
++         "%s%s hos_coop_local_rows(c->x[28], %s, %s, %s, %d); %s }"
++         "   /* (nx2/coop_local_views.py: the view's rows into its rect) */")
++
++
++def _rows_text(r0, r1, r3, site):
++    used = [(n, r) for n, r in (("_r0", r0), ("_r1", r1), ("_r3", r3)) if r]
++    decl = "float %s; " % ", ".join("%s[4]" % n for n, _ in used)
++    load = "".join("memcpy(%s, c->vreg[%d], 16); " % (n, r) for n, r in used)
++    store = "".join("memcpy(c->vreg[%d], %s, 16); " % (r, n) for n, r in (("_r0", r0), ("_r1", r1)) if r)
++    return _ROWS % (decl, load, "_r0" if r0 else "0", "_r1" if r1 else "0", "_r3" if r3 else "0", site, store)
++
++
++SITES = (
++    # the view-projection block: rows 0, 1 in q19, q20 (the ldp before), rows 2, 3 loaded here into q21, q22
++    (0x6bc708, (0xad405113, 0xad415915, 0x1e214044), _rows_text(19, 20, 22, 0)),
++    # the second block: row 0 into q26, then row 1 into q6
++    (0x6bcf8c, (0x9106a389, 0x3dc0013a, 0x9106e389), _rows_text(26, None, None, 1)),
++    (0x6bcf9c, (0x1e202048, 0x3dc00126, 0x91072389), _rows_text(None, 6, None, 2)),
++    # the gameplay view build: the camera's ratio into s0, then into the projection (x20) at +0xb0
++    (0x4c5334, (0x91192300, 0xbd414260, 0x39002295),
++     "{ extern void hos_coop_local_ratio(uint64_t projection, uint64_t camera, float *ratio); float _r; "
++     "memcpy(&_r, c->vreg[0], 4); hos_coop_local_ratio(c->x[20], c->x[19], &_r); uint32_t _u; memcpy(&_u, &_r, 4); "
++     "a64_vset64(c->vreg[0], _u); }   /* (nx2/coop_local_views.py: the view's own ratio) */"),
++)
++FUNCTIONS = (0x6bc520, 0x4c48c0)
++
++
++def _word(img, pc):
++    try:
++        return img.word(pc)
++    except Exception:
++        return None
++
++
++def _add(lifter, pc, text):
++    lifter.after[pc] = (lifter.after[pc] + "\n" if pc in lifter.after else "") + text
++
++
++def install(lifter, img, build_id):
++    """The sites into lifter.after, after what nx2/oot_wide.py and nx2/oot_jitter.py put there; returns how many."""
++    if build_id != BUILD_ID:
++        print("co-op local views: build %s is not %s: left out" % (build_id or "?", BUILD_ID))
++        return 0
++    n = 0
++    for off, words, text in SITES:
++        pc = MAIN + off
++        have = [_word(img, pc - 4), _word(img, pc), _word(img, pc + 4)]
++        if have != list(words):
++            print("co-op local views: main+%#x holds %s, not %s: left out" % (
++                off, " ".join("?" if w is None else "%08x" % w for w in have), " ".join("%08x" % w for w in words)))
++            continue
++        _add(lifter, pc, text)
++        n += 1
++    for f in FUNCTIONS:
++        lifter.no_local.add(MAIN + f)
++    print("co-op local views: %d of %d sites" % (n, len(SITES)))
++    return n

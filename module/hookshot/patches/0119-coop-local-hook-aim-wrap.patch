@@ -1,0 +1,57 @@
+Co-op split screen (ChaoticSPARTAN1): patch 0119 on Longshot v3.0.0 (after 0116; 0117 = the unequip wrap and
+0118 = local buttons are other streams: with them in, apply this one at -C1). Ledger B110.
+
+Co-op local split: the hookshot's aim compute is wrapped, so player 2's
+ hookshot and longshot aim with her own camera
+
+The hookshot component's aim compute (main+0x2dcff10, called by EquipmentUser::UpdateHookshotAimInfo main+0x2dff7e0
+from the AI node ExecuteEquipmentUserUpdateHookshotAimInfo) takes its ray's direction from the camera in slot 0 (the
+slot index is the constant 0 at all eleven aim call sites of main+0xf227f0), for every Player. In split screen player
+2's Player therefore aims along player 1's camera: her sight line and her hook go where player 1's picture centre is
+(round rc2.1r1c, matrix cells A adult Hookshot / Longshot P2). One wrap row (id 26, patch 0005's wraps): the module puts
+her camera in that slot for the one call of her Player's aim compute and puts player 1's back right after it
+(guarded: every aim compute serialised against her window; the swap arms only after clean read-only windows)
+(oot-remake-multiplayer lichii/hook/coop_local_hook_aim.h; LICHII_COOP_LOCAL_HOOK_AIM=0 turns it off). Words and build
+id checked; lift only, nothing else changes. Needs the game executable rebuilt.
+---
+diff --git a/nx2/coop_hooks.py b/nx2/coop_hooks.py
+--- a/nx2/coop_hooks.py
++++ b/nx2/coop_hooks.py
+@@ -75,6 +75,8 @@
+     coop_local_slots.install(lifter, img, build_id)
+     import coop_local_object_views   # (patch 0039: split screen, scene objects' records for each player's view)
+     coop_local_object_views.install(lifter, img, build_id)
++    import coop_local_hook_aim_wraps   # (patch 0119: split screen, player 2's hookshot aims with her own camera)
++    coop_local_hook_aim_wraps.install(lifter, img, build_id)
+     import coop_actor_lift   # (patch 0007: enemies, breakables, drops, projectiles)
+     coop_actor_lift.install(lifter, img, build_id)
+     import coop_puppet_guard   # (patch 0002: the other players' Link)
+diff --git a/nx2/coop_local_hook_aim_wraps.py b/nx2/coop_local_hook_aim_wraps.py
+new file mode 100644
+--- /dev/null
++++ b/nx2/coop_local_hook_aim_wraps.py
+@@ -0,0 +1,24 @@
++"""Co-op local split: the hookshot's aim compute is wrapped (patch 0119, ChaoticSPARTAN1; ledger B110).
++
++EquipmentUser::UpdateHookshotAimInfo (main+0x2dff7e0) calls the hookshot component's aim compute main+0x2dcff10 with
++x0 = the component (its +0x18 the piece, +0x28 / +0x30 the holder and id of the Player holding it). Its ray takes the
++direction of the camera in slot 0 (main+0x4c7e888's manager, slot table +0x230, actor parts+0x360, eye +0xaa8, look-at
+++0xab4), the same camera for every Player: in split screen player 2's hookshot and longshot aim along player 1's
++camera. Wrapped with patch 0005's wraps, the co-op module puts player 2's own camera in that slot for the one call of
++her Player's aim compute (phase 0) and puts player 1's back right after it (phase 1)
++(oot-remake-multiplayer lichii/hook/coop_local_hook_aim.h). Without the module's split the wrap does nothing.
++
++WRAPS: (id as in the module's coop_local_hook_aim.h, main offset, its first words), as coop_world_wraps.WRAPS.
++"""
++import coop_world_wraps
++
++WRAPS = (
++    # (x0 = the hookshot component) ldr w8, [x0, #0x30]; cmn w8, #1; b.eq; pacibsp; sub sp, #0x170; str d8; stp x29, x30;
++    # str x28
++    (26, 0x2dcff10, (0xb9403008, 0x3100051f, 0x54000560, 0xd503237f, 0xd105c3ff, 0xfd0093e8, 0xa912fbfd, 0xf9009ffc)),
++)
++
++
++def install(lifter, img, build_id):
++    """The wraps into lifter.wraps, with patch 0005's checks; returns how many went in."""
++    return coop_world_wraps.install(lifter, img, build_id, WRAPS)
